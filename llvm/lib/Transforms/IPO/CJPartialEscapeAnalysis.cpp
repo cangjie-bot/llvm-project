@@ -96,6 +96,26 @@ void setEscapeMeta(Instruction *I) {
   I->setMetadata("ea_val", MDNode::get(I->getContext(), {}));
 }
 
+// PEA is a CGSCC pass that revisits the same functions.  Once an object has
+// been rewritten to a stack alloca in an earlier run, a later run only sees
+// plain local memory for it: the field-depth escape state (EscapeDepth, i.e.
+// "a value loaded from this object is passed on") that the object carried in
+// its heap form is no longer represented in the IR.  A GC reference stored
+// into such a field may still be read back through that lost escaping path,
+// so treating it as a plain local store and stackifying it is unsound; keep
+// the stored value on the heap instead.
+static bool isStoringIntoStackifiedObject(Value *Ptr) {
+  Value *Base = findMemoryBasePointer(Ptr);
+  // findMemoryBasePointer deliberately stops at an addrspacecast (it cannot
+  // reason about inttoptr-style conversions on this path), but an
+  // addrspacecast is exactly how a PEA-stackified alloca is exposed as an
+  // addrspace(1) object.  Strip those casts and continue to the alloca.
+  while (auto *ASC = dyn_cast<AddrSpaceCastInst>(Base))
+    Base = findMemoryBasePointer(ASC->getOperand(0));
+  auto *AI = dyn_cast<AllocaInst>(Base);
+  return AI && AI->getMetadata("ea_val") != nullptr;
+}
+
 Type *getAllocaType(GlobalVariable *Klass, bool &HasRef, uint32_t &AS,
                     bool &NonMovArray, Instruction *Val) {
   Module *M = Klass->getParent();
@@ -2010,6 +2030,12 @@ public:
     if (!Loc || !SrcLoc) {
       return;
     }
+    if (isStoringIntoStackifiedObject(P)) {
+      SrcLoc->Escaped = true;
+      SrcLoc->EscapedInst = &I;
+      SrcLoc->EscapeState |= EscapeGlobal;
+      escapeHeap(*SrcLoc);
+    }
     if (SrcLoc->LoopDepth > Loc->LoopDepth) {
       SrcLoc->Escaped = true;
       SrcLoc->EscapedInst = &I;
@@ -2223,6 +2249,12 @@ private:
     if (VLoc == nullptr)
       return;
     assert(PLoc != nullptr && "PLoc is null when handle GCWrite!");
+    if (isStoringIntoStackifiedObject(P)) {
+      VLoc->Escaped = true;
+      VLoc->EscapedInst = II;
+      VLoc->EscapeState |= EscapeGlobal;
+      escapeHeap(*VLoc);
+    }
     if (VLoc->LoopDepth > PLoc->LoopDepth) {
       VLoc->Escaped = true;
       VLoc->EscapedInst = II;
