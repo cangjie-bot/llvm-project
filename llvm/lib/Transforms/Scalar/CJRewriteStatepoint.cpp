@@ -100,6 +100,15 @@ static cl::opt<unsigned> StructContainGCFieldThreshold(
     cl::desc("In the struct live analysis, if the gcfield of the struct "
              "exceeds this value, the struct SSA is used for analysis."));
 
+// The textual pass pipeline cannot pass an optimization level to this pass, so
+// the pass always runs with the level its pipeline position implies (0 when it
+// is named directly, 2 at -O2). Tests of the level-dependent cleanups use this
+// hidden option to pick the level explicitly.
+static cl::opt<unsigned> CJRewriteStatepointTestOptLevel(
+    "cj-rewrite-statepoint-test-opt-level", cl::Hidden, cl::init(0),
+    cl::desc("Override the speedup level used by cj-rewrite-statepoint "
+             "(testing only)"));
+
 namespace llvm {
 extern cl::opt<bool> CJPipeline;
 }
@@ -2932,6 +2941,11 @@ bool CJRewriteStatepoint::runOnFunction(Function &F, DominatorTree &DT,
          "need function body to rewrite statepoints in");
   assert(shouldRewriteStatepointsIn(F) && "mismatch in rewrite decision");
 
+  // Allow tests to exercise the level-dependent cleanups when the pass is run
+  // on its own through the textual pipeline.
+  unsigned EffectiveOptLevel =
+      OptLevel ? OptLevel : (unsigned)CJRewriteStatepointTestOptLevel;
+
   auto NeedsRewrite = [&TLI](Instruction &I) {
     const auto *Call = dyn_cast<CallBase>(&I);
     if (!Call || isa<GCStatepointInst>(Call) ||
@@ -3067,7 +3081,7 @@ bool CJRewriteStatepoint::runOnFunction(Function &F, DominatorTree &DT,
 
   if (!ParsePointNeeded.empty())
     MadeChange |= insertParsePoints(F, DT, PostDT, TTI, ParsePointNeeded,
-                                    DVCache, KnownBases, OptLevel);
+                                    DVCache, KnownBases, EffectiveOptLevel);
 
   return MadeChange;
 }

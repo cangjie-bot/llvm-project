@@ -14,12 +14,15 @@
 
 #include "llvm/ADT/Optional.h"
 #include "llvm/ADT/Triple.h"
+#include "llvm/Analysis/MemoryLocation.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Argument.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CJIntrinsics.h"
 #include "llvm/IR/CallingConv.h"
 #include "llvm/IR/Constant.h"
+#include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/InstIterator.h"
@@ -35,6 +38,8 @@
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Scalar/InsertCJTBAA.h"
+
+#include <climits>
 
 #define DEBUG_TYPE "gc-live-analysis"
 
@@ -145,31 +150,182 @@ prepareStructData(Function &F, SetVector<Value *> &AllStructs,
   }
 }
 
-using StructDefineTy = MapVector<Value *, SetVector<Instruction *>>;
-static void computeStructDefineSet(BasicBlock &BB, StructDefineTy &StructDefs,
-                                   SetVector<Value *> &AllStructs) {
-  for (Instruction &I : BB) {
-    Value *Base = nullptr;
-    if (auto SI = dyn_cast<StoreInst>(&I)) {
-      Base = findMemoryBasePointer(SI->getPointerOperand());
-    } else if (auto II = dyn_cast<IntrinsicInst>(&I)) {
-      Intrinsic::ID IID = II->getIntrinsicID();
-      if (IID == Intrinsic::memset || IID == Intrinsic::memcpy ||
-          IID == Intrinsic::memmove) {
-        Base = findMemoryBasePointer(II->getArgOperand(0));
-      }
-    }
-
-    if (Base != nullptr && AllStructs.count(Base)) {
-      StructDefs[Base].insert(&I);
-    }
+// An ordinary reference store or a zero fill can initialize a GC slot. A
+// transfer is deliberately excluded: its source may be the very same slot. The
+// one transfer shape that is safe is recognized by getFullObjectArgumentCopy.
+static Optional<MemoryLocation> getGCInitializingWrite(const Instruction &I,
+                                                       const DataLayout &DL) {
+  if (auto *SI = dyn_cast<StoreInst>(&I)) {
+    const Value *V = SI->getValueOperand();
+    auto *C = dyn_cast<ConstantInt>(V);
+    bool ZeroFill =
+        C && C->isZero() && DL.typeSizeEqualsStoreSize(C->getType());
+    if (SI->isSimple() && !isa<UndefValue>(V) &&
+        (isGCPointerType(V->getType()) || ZeroFill))
+      return MemoryLocation::get(SI);
+  } else if (auto *MI = dyn_cast<MemSetInst>(&I)) {
+    auto *Byte = dyn_cast<ConstantInt>(MI->getValue());
+    auto *Len = dyn_cast<ConstantInt>(MI->getLength());
+    if (!MI->isVolatile() && Byte && Byte->isZero() && Len &&
+        Len->getValue().getActiveBits() <= sizeof(uint64_t) * CHAR_BIT)
+      return MemoryLocation::getForDest(MI);
   }
+  return None;
+}
+
+// The source of a copy this analysis is willing to trust has to be a pointer
+// argument of the function, seen through bitcasts only.  A copy source computed
+// by the function itself - a select, a phi, a GEP into another object - may
+// name the object being initialized, and the copy would then forward the very
+// slots the initializer still owns.  Pointers to a whole object are also how
+// the frontend passes an aggregate argument in, so the argument shape is both
+// the safe one and the one that matters in practice.
+static const Argument *getCopySourceArgument(const Value *Ptr) {
+  while (true) {
+    if (auto *BC = dyn_cast<BitCastInst>(Ptr)) {
+      Ptr = BC->getOperand(0);
+      continue;
+    }
+    auto *CE = dyn_cast<ConstantExpr>(Ptr);
+    if (CE && CE->getOpcode() == Instruction::BitCast) {
+      Ptr = CE->getOperand(0);
+      continue;
+    }
+    break;
+  }
+  auto *A = dyn_cast<Argument>(Ptr);
+  return A && A->getType()->isPointerTy() ? A : nullptr;
+}
+
+// A whole-object copy from such an argument initializes every GC slot at once,
+// which is exactly the runtime shape of "copy the aggregate argument into the
+// fresh stack object".  Accept only that shape: an ordinary non-volatile memcpy
+// whose length is statically the whole object and whose destination is the
+// object itself.  A copy that leaves any byte untouched would leave the slots
+// in that byte range uninitialized, so it cannot stand in for the
+// initializer.
+static Optional<MemoryLocation> getFullObjectArgumentCopy(const Instruction &I,
+                                                          const AllocaInst &AI,
+                                                          uint64_t ObjectSize) {
+  auto *MI = dyn_cast<MemCpyInst>(&I);
+  if (!MI || MI->isVolatile())
+    return None;
+  auto *Len = dyn_cast<ConstantInt>(MI->getLength());
+  if (!Len || Len->getValue() != ObjectSize)
+    return None;
+  if (MI->getRawDest()->stripPointerCasts() != &AI ||
+      !getCopySourceArgument(MI->getRawSource()))
+    return None;
+  return MemoryLocation::getForDest(MI);
+}
+
+// The layout map precisely describes struct fields, arrays of structs and flat
+// pointer arrays, but not vectors or nested arrays. Only rely on the map for
+// shapes it enumerates completely, because a reference slot missing from the
+// map would also be missing from the set of slots to overwrite.
+static bool hasKnownGCLayout(Type *Ty) {
+  if (auto *ST = dyn_cast<StructType>(Ty))
+    return llvm::all_of(ST->elements(), hasKnownGCLayout);
+  if (!containsGCPtrType(Ty) || isGCPointerType(Ty))
+    return true;
+  auto *AT = dyn_cast<ArrayType>(Ty);
+  if (!AT)
+    return false;
+  Type *ElementType = AT->getElementType();
+  return (isGCPointerType(ElementType) || isa<StructType>(ElementType)) &&
+         hasKnownGCLayout(ElementType);
+}
+
+// A pointer rooted in a global or in another alloca cannot reach the target:
+// the target is a function-local object, so it shares no storage with either. A
+// value the analysis cannot trace back to an object - a load or call result, an
+// argument - may still point into the target.
+static bool isProvablyOutside(const Value *Ptr, const Value *Target) {
+  if (!Ptr->getType()->isPointerTy())
+    return true;
+  const Value *Obj = getUnderlyingObject(Ptr);
+  if (Obj == Target)
+    return false;
+  return isa<GlobalVariable>(Obj) || isa<AllocaInst>(Obj);
+}
+
+// Instructions that are not slot initializing writes can still break the
+// analysis, but only in two ways: by reading a slot the initializer still owns,
+// which exposes the uninitialized bytes to the program, or by running the GC,
+// which exposes them to the collector. Reads rooted outside the target are
+// harmless, and that includes the static root read of a value held in a global:
+// llvm.cj.gcread.static.ref reads memory only through its argument
+// (IntrReadMem, IntrArgMemOnly) and never runs the collector. Every other call
+// is treated as a safepoint, since even a read-only callee can reach a poll.
+static bool skipsNonTargetAccess(const Instruction &I, const Value &Target) {
+  if (auto *MT = dyn_cast<MemTransferInst>(&I))
+    return isProvablyOutside(MT->getRawSource(), &Target);
+  if (auto *CB = dyn_cast<CallBase>(&I)) {
+    auto *II = dyn_cast<IntrinsicInst>(CB);
+    if (!II || II->getIntrinsicID() != Intrinsic::cj_gcread_static_ref)
+      return false;
+    return II->onlyAccessesArgMemory() && !II->mayWriteToMemory() &&
+           isProvablyOutside(II->getArgOperand(0), &Target);
+  }
+  if (auto *LI = dyn_cast<LoadInst>(&I))
+    return isProvablyOutside(LI->getPointerOperand(), &Target);
+  return !I.mayReadFromMemory();
+}
+
+// Only GC-inserted whole-object initializers are candidates. Track slots in
+// program order; a header store cannot discharge a payload slot, and a
+// whole-object copy from a pointer argument discharges all of them at once.
+// Stop at the block boundary rather than inferring initialization along other
+// CFG paths.
+static bool areGCSlotsOverwritten(const MemSetInst &Init, AllocaInst &AI,
+                                  const MapVector<uint64_t, bool> &Layout,
+                                  const DataLayout &DL) {
+  auto *ST = dyn_cast<StructType>(AI.getAllocatedType());
+  auto *Len = dyn_cast<ConstantInt>(Init.getLength());
+  if (!ST || !hasKnownGCLayout(ST) ||
+      Init.getRawDest()->stripPointerCasts() != &AI || !Len)
+    return false;
+  const uint64_t ObjectSize = DL.getStructLayout(ST)->getSizeInBytes();
+  if (Len->getValue() != ObjectSize)
+    return false;
+
+  SmallVector<uint64_t> Pending;
+  for (const auto &Field : Layout)
+    if (Field.second)
+      Pending.push_back(Field.first);
+  if (Pending.empty())
+    return false;
+
+  const uint64_t SlotSize = DL.getPointerSize(1);
+  for (const Instruction *I = Init.getNextNode(); I; I = I->getNextNode()) {
+    if (isa<DbgInfoIntrinsic>(I))
+      continue;
+    auto Write = getGCInitializingWrite(*I, DL);
+    if (!Write)
+      Write = getFullObjectArgumentCopy(*I, AI, ObjectSize);
+    if (!Write) {
+      if (!skipsNonTargetAccess(*I, AI))
+        return false;
+      continue;
+    }
+    int64_t Offset;
+    if (!Write->Size.isPrecise() || Write->Size.getValue() < SlotSize ||
+        GetPointerBaseWithConstantOffset(Write->Ptr, Offset, DL) != &AI ||
+        Offset < 0)
+      continue;
+    const uint64_t Start = Offset;
+    const uint64_t MaxDelta = Write->Size.getValue() - SlotSize;
+    llvm::erase_if(Pending, [Start, MaxDelta](uint64_t Field) {
+      return Field >= Start && Field - Start <= MaxDelta;
+    });
+    if (Pending.empty())
+      return true;
+  }
+  return false;
 }
 
 // Some redundant memsets can be deleted after liveness variable analysis.
-static void eliminateDeadMemset(StructLiveData &StructLives, Function &F,
-                                PostDominatorTree &PostDT,
-                                AllocaAnalysisData &AllocaData,
+static void eliminateDeadMemset(Function &F, AllocaAnalysisData &AllocaData,
                                 SmallSet<Value *, 8> &InsertedMemset,
                                 SmallSet<Value *, 8> &StackPointeeObjects) {
   SetVector<Value *> &AllStructs = AllocaData.Structs;
@@ -182,19 +338,12 @@ static void eliminateDeadMemset(StructLiveData &StructLives, Function &F,
   prepareStructData(F, AllStructs, CallStructSet, StructToMemsetMap,
                     InsertedMemset);
 
-  // record map <Struct, Set<Struct Defines>>
-  MapVector<Value *, SetVector<Instruction *>> StructDefs;
-
-  for (BasicBlock &BB : F) {
-    if (!StructLives.KillSet[&BB].empty()) {
-      computeStructDefineSet(BB, StructDefs, AllStructs);
-    }
-  }
+  const DataLayout &DL = F.getParent()->getDataLayout();
 
   SmallSetVector<Instruction *, 8> DeadMemsets;
   SmallSetVector<Value *, 8> RecordAIs;
 
-  for (auto &P : StructDefs) {
+  for (auto &P : StructToMemsetMap) {
     Value *V = P.first;
     // The zero initializer of a stack pointee is required for GC safety: the
     // object is reported live at safepoints because another stack object
@@ -202,28 +351,12 @@ static void eliminateDeadMemset(StructLiveData &StructLives, Function &F,
     // redefinition would scan uninitialized memory.  Never delete it.
     if (StackPointeeObjects.count(V))
       continue;
-    // If this AI does not have memset, or as the parameter of the call
-    // instruction.do nothing.
-    if (!StructToMemsetMap.count(V) || CallStructSet.count(V))
+    auto Layout = AllocaData.StructLayoutGCPtrMap.find(V);
+    if (CallStructSet.count(V) ||
+        Layout == AllocaData.StructLayoutGCPtrMap.end())
       continue;
-
-    assert(P.second.size() > 0 && "The AI has no definition point!");
-    // If the AI definition point is only memset, do nothing.
-    if (P.second.size() == 1)
-      continue;
-
-    Instruction *MI = StructToMemsetMap[V];
-    bool CanDominate = true;
-    for (auto Def : P.second) {
-      // If the define point cannot post-dominates the memset inst, we need
-      // this memset inst.
-      if (Def != MI && !PostDT.dominates(Def, MI)) {
-        CanDominate = false;
-        break;
-      }
-    }
-
-    if (CanDominate) {
+    auto *MI = cast<MemSetInst>(P.second);
+    if (areGCSlotsOverwritten(*MI, *cast<AllocaInst>(V), Layout->second, DL)) {
       DeadMemsets.insert(MI);
       RecordAIs.insert(V);
     }
@@ -2113,8 +2246,8 @@ void LivenessData::computeGCFieldLiveness(
 
   // Eliminate dead cjmemset. Only works at O2, because cjdb needs it at O0.
   if (OptLevel == 2) {
-    eliminateDeadMemset(StructLA.Data, F, PostDT, AllocaData,
-                        StructLA.InsertedMemset, StructLA.StackPointeeObjects);
+    eliminateDeadMemset(F, AllocaData, StructLA.InsertedMemset,
+                        StructLA.StackPointeeObjects);
   }
 }
 
