@@ -1427,6 +1427,12 @@ public:
     }
   }
 
+  // An allocation promoted in an earlier CGSCC visit is still an object,
+  // not a temporary address. Recompute its field escape relationships using
+  // the same edge semantics as a heap allocation.
+  NewLocation(AllocaInst *AI, unsigned LoopDepth)
+      : ObjectLocation(NewLoc, AI, AI->getFunction(), LoopDepth) {}
+
   bool isNew() const override { return true; }
 
   int EscapeEdge(ObjectLocation &Src, int Path) override {
@@ -1612,6 +1618,23 @@ public:
       }
     }
     MayReplaceObjectNum = AllLocations.size() - ArgsObjectNum;
+    // Keep previously promoted objects in the propagation graph, after the
+    // heap allocations eligible for rewriting and before temporary locations.
+    for (Function *Func : SCCFunctions) {
+      LoopInfo &LI = LookupLoopInfo(*Func);
+      for (BasicBlock &BB : *Func) {
+        for (Instruction &I : BB) {
+          auto *AI = dyn_cast<AllocaInst>(&I);
+          if (!AI || !AI->getMetadata("ea_val"))
+            continue;
+          auto *Loc = new NewLocation(AI, LI.getLoopDepth(&BB));
+          AllLocations.push_back(Loc);
+          ValueToLocMap[AI] = Loc;
+          enqueueUsers(AI);
+        }
+      }
+    }
+    ObjectLocationsEnd = AllLocations.size();
 
 #ifndef NDEBUG
     doPrintFuncObjects(AllLocations);
@@ -2138,6 +2161,10 @@ private:
 
   unsigned MayReplaceObjectNum = 0;
 
+  // [0, ObjectLocationsEnd) includes parameters, heap allocations and
+  // previously stackified objects. Only heap allocations can be rewritten.
+  unsigned ObjectLocationsEnd = 0;
+
   SmallVector<Instruction *, 8> Queue;
 
   SmallPtrSet<User *, 8> Visited;
@@ -2342,7 +2369,7 @@ private:
     deleteTempLocs();
 
     SmallVector<ObjectLocation *, 8> EscapedLoc;
-    for (unsigned i = 0; i < ArgsObjectNum + MayReplaceObjectNum; i++) {
+    for (unsigned i = 0; i < ObjectLocationsEnd; i++) {
       EscapedLoc.push_back(AllLocations[i]);
     }
     if (HeapLoc != nullptr) {
@@ -2363,11 +2390,11 @@ private:
     // These locations may have interdependent relationships. To minimize
     // compilation time as much as possible, nodes with fewer reachable edges
     // need to be processed first
-    llvm::sort(AllLocations.begin() + ArgsObjectNum + MayReplaceObjectNum,
+    llvm::sort(AllLocations.begin() + ObjectLocationsEnd,
                AllLocations.end(), [](ObjectLocation *L, ObjectLocation *R) {
                  return L->EdgesSet.size() < R->EdgesSet.size();
                });
-    for (unsigned Index = ArgsObjectNum + MayReplaceObjectNum;
+    for (unsigned Index = ObjectLocationsEnd;
          Index < AllLocations.size(); Index++) {
       ObjectLocation *CurLoc = AllLocations[Index];
       CurLoc->passEdges(true);
