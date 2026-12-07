@@ -2007,8 +2007,10 @@ static unsigned computeArrayTypeOffsets(ArrayType *AT,
   uint64_t Size = AT->getNumElements();
   Type *ElementType = AT->getElementType();
   if (isa<PointerType>(ElementType)) {
+    const uint64_t ElementSize =
+        DL.getTypeAllocSize(ElementType).getFixedSize();
     for (unsigned Index = 0; Index < Size; Index++) {
-      uint64_t EleOff = BaseOff + Index * 8; // 8: pointer size
+      uint64_t EleOff = BaseOff + Index * ElementSize;
       StructDL[EleOff] = true;
     }
     GCFieldNum += Size;
