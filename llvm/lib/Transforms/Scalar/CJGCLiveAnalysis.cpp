@@ -645,7 +645,7 @@ void StructLiveAnalysis::insertInitializerAfterLifetime(Value *V,
     CallInst *Call = IRB.CreateMemSet(CI->getArgOperand(1), IRB.getInt8(0),
                                       CI->getArgOperand(0), Align(8), false);
     Call->setDebugLoc(CI->getDebugLoc());
-    InsertedMemset.insert(CI);
+    InsertedMemset.insert(Call);
   } else if (AllocaType->isPointerTy()) {
     StoreInst *SI = IRB.CreateStore(
         ConstantPointerNull::get(cast<PointerType>(AllocaType)), AI);
