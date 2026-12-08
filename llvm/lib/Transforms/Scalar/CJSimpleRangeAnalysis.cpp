@@ -51,61 +51,70 @@ CJSimpleRangeAnalysisPass::getValidConstantInteger(Value *V) {
 }
 
 // Calculate the difference of LHS based on base value and return base.
+Value *CJSimpleRangeAnalysisPass::reducePHI(
+    PHINode *Phi, APInt &APValue, SmallSet<Value *, 8> &Visited) {
+  // Phi in loop header, stop.
+  auto *L = LI->getLoopFor(Phi->getParent());
+  if (L && L->getHeader() == Phi->getParent())
+    return nullptr;
+  Value *OriginBV = nullptr;
+  APInt OriginDiff = APValue;
+  // Be sure all incoming values are from same base value.
+  for (unsigned I = 0, E = Phi->getNumIncomingValues(); I != E; ++I) {
+    APInt TmpDiff = APValue;
+    auto *BV =
+        getRangeFromInitValue(Phi->getIncomingValue(I), TmpDiff, Visited);
+    if (!OriginBV) {
+      OriginBV = BV;
+      OriginDiff = TmpDiff;
+    } else if (OriginBV != BV || OriginDiff != TmpDiff) {
+      return nullptr;
+    }
+  }
+  APValue = OriginDiff;
+  return OriginBV;
+}
+
+Value *CJSimpleRangeAnalysisPass::reduceBinaryOp(
+    Value *LHS, int64_t IV, bool IsSub, APInt &APValue,
+    SmallSet<Value *, 8> &Visited) {
+  if (IsSub)
+    APValue -= IV;
+  else
+    APValue += IV;
+  return getRangeFromInitValue(LHS, APValue, Visited);
+}
+
 Value *CJSimpleRangeAnalysisPass::getRangeFromInitValue(
     Value *V, APInt &APValue, SmallSet<Value *, 8> &Visited) {
-  Value *OPLHS;
-  ConstantInt *OPConstInt;
   if (!Visited.insert(V).second)
-    return V;
+    return V; // Revisited: each value is reduced only once.
   // Phi needs to ensure that all incoming values have the same base and
   // difference.
-  if (auto *Phi = dyn_cast<PHINode>(V)) {
-    Value *OriginBV = nullptr;
-    APInt OriginDiff = APValue;
-    // Phi in loop header, stop.
-    auto *L = LI->getLoopFor(Phi->getParent());
-    if (L && L->getHeader() == Phi->getParent())
-      return V;
-    // Be sure all incoming values are from same base value.
-    for (unsigned I = 0, E = Phi->getNumIncomingValues(); I != E; ++I) {
-      APInt TmpDiff = APValue;
-      auto *BV =
-          getRangeFromInitValue(Phi->getIncomingValue(I), TmpDiff, Visited);
-      if (!OriginBV) {
-        OriginBV = BV;
-        OriginDiff = TmpDiff;
-      } else if (OriginBV != BV || OriginDiff != TmpDiff) {
-        return V;
-      }
-    }
-    APValue = OriginDiff;
-    return OriginBV;
-  }
+  if (auto *Phi = dyn_cast<PHINode>(V))
+    if (Value *BV = reducePHI(Phi, APValue, Visited))
+      return BV;
   using namespace PatternMatch;
-  if (match(V, m_Add(m_Value(OPLHS), m_ConstantInt(OPConstInt)))) {
-    APValue += OPConstInt->getSExtValue();
-    return getRangeFromInitValue(OPLHS, APValue, Visited);
-  }
-  if (match(V, m_Sub(m_Value(OPLHS), m_ConstantInt(OPConstInt)))) {
-    APValue -= OPConstInt->getSExtValue();
-    return getRangeFromInitValue(OPLHS, APValue, Visited);
-  }
+  Value *OPLHS;
+  ConstantInt *OPConstInt;
+  if (match(V, m_Add(m_Value(OPLHS), m_ConstantInt(OPConstInt))))
+    return reduceBinaryOp(OPLHS, OPConstInt->getSExtValue(), /*IsSub=*/false,
+                          APValue, Visited);
+  if (match(V, m_Sub(m_Value(OPLHS), m_ConstantInt(OPConstInt))))
+    return reduceBinaryOp(OPLHS, OPConstInt->getSExtValue(), /*IsSub=*/true,
+                          APValue, Visited);
   ConstantFP *OPConstFP;
   if (match(V, m_FAdd(m_Value(OPLHS), m_ConstantFP(OPConstFP)))) {
     auto [Valid, IV] = getValidConstantInteger(OPConstFP);
-    if (Valid) {
-      APValue += IV;
-      return getRangeFromInitValue(OPLHS, APValue, Visited);
-    }
+    if (Valid)
+      return reduceBinaryOp(OPLHS, IV, /*IsSub=*/false, APValue, Visited);
   }
   if (match(V, m_FSub(m_Value(OPLHS), m_ConstantFP(OPConstFP)))) {
     auto [Valid, IV] = getValidConstantInteger(OPConstFP);
-    if (Valid) {
-      APValue -= IV;
-      return getRangeFromInitValue(OPLHS, APValue, Visited);
-    }
+    if (Valid)
+      return reduceBinaryOp(OPLHS, IV, /*IsSub=*/true, APValue, Visited);
   }
-  return V;
+  return V; // Unmatched shape or rejected FP constant: V stays its own base.
 }
 
 std::pair<Value *, int64_t>

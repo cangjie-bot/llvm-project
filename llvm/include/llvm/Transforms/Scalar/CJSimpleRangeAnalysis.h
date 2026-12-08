@@ -60,6 +60,17 @@ struct CJSimpleRangeAnalysisPass
   Value *getRangeFromInitValue(Value *V, APInt &APValue,
                                SmallSet<Value *, 8> &Visited);
 
+  // Reduce a phi whose incoming values all reduce to the same (base, diff);
+  // return nullptr when the phi must stay its own base (loop-header phi or
+  // inconsistent incoming reductions).
+  Value *reducePHI(PHINode *Phi, APInt &APValue,
+                   SmallSet<Value *, 8> &Visited);
+
+  // Reduce "op LHS, C" with op in {add, sub, fadd, fsub} and C an accepted
+  // constant: fold C into the running difference and continue with LHS.
+  Value *reduceBinaryOp(Value *LHS, int64_t IV, bool IsSub, APInt &APValue,
+                        SmallSet<Value *, 8> &Visited);
+
   std::pair<Value *, int64_t> checkAndGetConditionBaseDiff(BranchInst *BI,
                                                            APInt &Diff);
 
