@@ -29,6 +29,24 @@ static cl::opt<bool> EnableCJSimpleRA("enable-cj-simple-ra", cl::Hidden,
 
 constexpr unsigned BIT_WIDTH_64 = 64;
 
+// Maximum static FAdd/FSub/PHI chain depth walked by isProvenIntegerValuedFP.
+// With int32-range constants each step moves the value by at most 2^31, so a
+// cap of 2^12 keeps |value| below 2^43 < 2^53, where every integer is exactly
+// representable as double. Exposed as a hidden option so the lit tests can
+// drive the refusal arms with small inputs.
+static cl::opt<unsigned> MaxProveChainDepth(
+    "cj-simple-ra-max-prove-depth", cl::Hidden, cl::init(1U << 12),
+    cl::desc("Maximum FAdd/FSub/PHI chain length proven integer-valued"));
+
+// Maximum accumulated |constant| (sum of |c_i|) allowed when modeling an
+// FAdd/FSub chain as base+diff. Every proven base is bounded by 2^43, so with
+// Mag <= 2^51 all partial sums stay below 2^43 + 2^51 < 2^53, where every
+// integer is exactly representable as a double. Exposed as a hidden option for
+// the same reason.
+static cl::opt<uint64_t> MaxExactChainMag(
+    "cj-simple-ra-max-exact-mag", cl::Hidden, cl::init(1ULL << 51),
+    cl::desc("Maximum |constant| sum modeled exactly as base+diff"));
+
 // Get constant int if valid.
 std::pair<bool, int64_t>
 CJSimpleRangeAnalysisPass::getValidConstantInteger(Value *V) {
@@ -50,9 +68,130 @@ CJSimpleRangeAnalysisPass::getValidConstantInteger(Value *V) {
   return {false, 0};
 }
 
+// Return true if V is provably an integer-valued, finite, non-NaN double at
+// runtime. Mapping ordered float predicates to signed integer predicates (see
+// getCRs) is sound only for such values: a float comparison of an
+// integer-valued double against an integer-valued double constant behaves
+// exactly like the corresponding integer comparison. Values that may carry a
+// fractional part or NaN (e.g. results of fdiv/fmul, loads, arguments) must
+// not be modeled as integers.
+bool CJSimpleRangeAnalysisPass::isProvenIntegerValuedFP(
+    Value *V, unsigned Depth, unsigned *ProvenHeight) {
+  // Memoize positives with the height of their proof: the verdict depends
+  // only on the def subgraph of V (and LoopInfo), not on the entry depth, so
+  // it is reusable across the repeated queries from simplifyBinaryInst and
+  // processBasicBlock. The depth budget is a property of the query though: a
+  // cached proof still consumes its height when reused deeper, and skipping
+  // that would let a chain of cached subchains exceed the cap that bounds
+  // |value| and the exactness of the base+diff model. Negatives are not
+  // memoized: a depth-truncated walk is "unfinished", not "unprovable".
+  auto Cached = ProvenIntFP.find(V);
+  if (Cached != ProvenIntFP.end()) {
+    if (Depth + Cached->second > MaxProveChainDepth)
+      return false;
+    if (ProvenHeight)
+      *ProvenHeight = Cached->second;
+    return true;
+  }
+  // Cycle cut: reaching V while its own proof is still being computed means
+  // a def-cycle through phis. Such a proof can never complete (without the
+  // cut it would burn the depth cap and return false), so return false
+  // without caching.
+  if (!ProvingIntFP.insert(V).second)
+    return false;
+  unsigned Height = 0;
+  bool Proven = isProvenIntegerValuedFPImpl(V, Depth, Height);
+  ProvingIntFP.erase(V);
+  if (Proven) {
+    ProvenIntFP[V] = Height;
+    if (ProvenHeight)
+      *ProvenHeight = Height;
+  }
+  return Proven;
+}
+
+bool CJSimpleRangeAnalysisPass::isProvenIntegerValuedFPImpl(Value *V,
+                                                            unsigned Depth,
+                                                            unsigned &Height) {
+  if (Depth > MaxProveChainDepth)
+    return false;
+  // An integer-valued double constant in the int32 range is exact, finite and
+  // not NaN (getValidConstantInteger checks all of this). It is a leaf of the
+  // proof: no chain step is charged below it.
+  if (getValidConstantInteger(V).first) {
+    Height = 0;
+    return true;
+  }
+  // sitofp/uitofp of an integer always yields a finite, non-NaN,
+  // integer-valued double (rounding to nearest keeps integrality). Only the
+  // double form is modeled, because the constants and the base+diff ledger of
+  // this pass are doubles. Restrict the source width to 32 bits so that the
+  // FAdd/FSub chains tracked below, with int32-range constants, cannot push
+  // the value into the region where double spacing exceeds 1 and rounding
+  // would absorb constants.
+  if (auto *CI = dyn_cast<CastInst>(V)) {
+    Type *SrcTy = CI->getOperand(0)->getType();
+    bool IsIntToDouble = CI->getType()->isDoubleTy() && SrcTy->isIntegerTy() &&
+                         SrcTy->getIntegerBitWidth() <= 32;
+    if (IsIntToDouble)
+      Height = 0;
+    return IsIntToDouble;
+  }
+  if (auto *PN = dyn_cast<PHINode>(V)) {
+    // Phi in loop header, stop.
+    auto *L = LI->getLoopFor(PN->getParent());
+    if (L && L->getHeader() == PN->getParent())
+      return false;
+    unsigned MaxIncomingHeight = 0;
+    for (Value *IV : PN->incoming_values()) {
+      unsigned IncomingHeight = 0;
+      if (!isProvenIntegerValuedFP(IV, Depth + 1, &IncomingHeight))
+        return false;
+      if (IncomingHeight > MaxIncomingHeight)
+        MaxIncomingHeight = IncomingHeight;
+    }
+    Height = MaxIncomingHeight + 1;
+    return true;
+  }
+  // getRangeFromInitValue models FAdd/FSub with int32-range integer-valued
+  // constants as base+diff. Such operations preserve integrality (the rounded
+  // result of a real-number sum of integer-valued doubles is still
+  // integer-valued) and stay NaN/Inf-free for the magnitudes allowed above.
+  using namespace PatternMatch;
+  Value *OPLHS = nullptr;
+  ConstantFP *OPConstFP = nullptr;
+  if (match(V, m_FAdd(m_Value(OPLHS), m_ConstantFP(OPConstFP))) ||
+      match(V, m_FSub(m_Value(OPLHS), m_ConstantFP(OPConstFP)))) {
+    if (!getValidConstantInteger(OPConstFP).first)
+      return false;
+    unsigned OperandHeight = 0;
+    if (!isProvenIntegerValuedFP(OPLHS, Depth + 1, &OperandHeight))
+      return false;
+    Height = OperandHeight + 1;
+    return true;
+  }
+  return false;
+}
+
 // Calculate the difference of LHS based on base value and return base.
+// When Mag is non-null, accumulate the sum of |constant| along the walk,
+// saturating instead of wrapping: a magnitude that cannot be bounded must
+// refuse the fold rather than silently pass the cap check.
+void CJSimpleRangeAnalysisPass::accumulateMag(APInt *Mag, int64_t IV) {
+  if (!Mag)
+    return;
+  uint64_t Step =
+      IV < 0 ? -static_cast<uint64_t>(IV) : static_cast<uint64_t>(IV);
+  uint64_t Cur = Mag->getZExtValue();
+  uint64_t Max = MaxExactChainMag.getValue();
+  if (Step > Max || Cur > Max - Step)
+    *Mag = APInt(64, ~0ULL); // saturate beyond any cap
+  else
+    *Mag = APInt(64, Cur + Step);
+}
+
 Value *CJSimpleRangeAnalysisPass::reducePHI(
-    PHINode *Phi, APInt &APValue, SmallSet<Value *, 8> &Visited) {
+    PHINode *Phi, APInt &APValue, SmallSet<Value *, 8> &Visited, APInt *Mag) {
   // Phi in loop header, stop.
   auto *L = LI->getLoopFor(Phi->getParent());
   if (L && L->getHeader() == Phi->getParent())
@@ -63,7 +202,7 @@ Value *CJSimpleRangeAnalysisPass::reducePHI(
   for (unsigned I = 0, E = Phi->getNumIncomingValues(); I != E; ++I) {
     APInt TmpDiff = APValue;
     auto *BV =
-        getRangeFromInitValue(Phi->getIncomingValue(I), TmpDiff, Visited);
+        getRangeFromInitValue(Phi->getIncomingValue(I), TmpDiff, Visited, Mag);
     if (!OriginBV) {
       OriginBV = BV;
       OriginDiff = TmpDiff;
@@ -77,42 +216,39 @@ Value *CJSimpleRangeAnalysisPass::reducePHI(
 
 Value *CJSimpleRangeAnalysisPass::reduceBinaryOp(
     Value *LHS, int64_t IV, bool IsSub, APInt &APValue,
-    SmallSet<Value *, 8> &Visited) {
+    SmallSet<Value *, 8> &Visited, APInt *Mag) {
   if (IsSub)
     APValue -= IV;
   else
     APValue += IV;
-  return getRangeFromInitValue(LHS, APValue, Visited);
+  accumulateMag(Mag, IV);
+  return getRangeFromInitValue(LHS, APValue, Visited, Mag);
 }
 
 Value *CJSimpleRangeAnalysisPass::getRangeFromInitValue(
-    Value *V, APInt &APValue, SmallSet<Value *, 8> &Visited) {
+    Value *V, APInt &APValue, SmallSet<Value *, 8> &Visited, APInt *Mag) {
   if (!Visited.insert(V).second)
     return V; // Revisited: each value is reduced only once.
   // Phi needs to ensure that all incoming values have the same base and
   // difference.
   if (auto *Phi = dyn_cast<PHINode>(V))
-    if (Value *BV = reducePHI(Phi, APValue, Visited))
+    if (Value *BV = reducePHI(Phi, APValue, Visited, Mag))
       return BV;
   using namespace PatternMatch;
   Value *OPLHS;
   ConstantInt *OPConstInt;
   if (match(V, m_Add(m_Value(OPLHS), m_ConstantInt(OPConstInt))))
     return reduceBinaryOp(OPLHS, OPConstInt->getSExtValue(), /*IsSub=*/false,
-                          APValue, Visited);
+                          APValue, Visited, Mag);
   if (match(V, m_Sub(m_Value(OPLHS), m_ConstantInt(OPConstInt))))
     return reduceBinaryOp(OPLHS, OPConstInt->getSExtValue(), /*IsSub=*/true,
-                          APValue, Visited);
+                          APValue, Visited, Mag);
   ConstantFP *OPConstFP;
-  if (match(V, m_FAdd(m_Value(OPLHS), m_ConstantFP(OPConstFP)))) {
+  bool IsFSub = match(V, m_FSub(m_Value(OPLHS), m_ConstantFP(OPConstFP)));
+  if (IsFSub || match(V, m_FAdd(m_Value(OPLHS), m_ConstantFP(OPConstFP)))) {
     auto [Valid, IV] = getValidConstantInteger(OPConstFP);
     if (Valid)
-      return reduceBinaryOp(OPLHS, IV, /*IsSub=*/false, APValue, Visited);
-  }
-  if (match(V, m_FSub(m_Value(OPLHS), m_ConstantFP(OPConstFP)))) {
-    auto [Valid, IV] = getValidConstantInteger(OPConstFP);
-    if (Valid)
-      return reduceBinaryOp(OPLHS, IV, /*IsSub=*/true, APValue, Visited);
+      return reduceBinaryOp(OPLHS, IV, IsFSub, APValue, Visited, Mag);
   }
   return V; // Unmatched shape or rejected FP constant: V stays its own base.
 }
@@ -129,7 +265,24 @@ CJSimpleRangeAnalysisPass::checkAndGetConditionBaseDiff(BranchInst *BI,
     if (!Tag)
       return {nullptr, 0};
     SmallSet<Value *, 8> Visited;
-    return {getRangeFromInitValue(CmpLHS, Diff, Visited), IV};
+    APInt Mag(64, 0);
+    Value *Base = getRangeFromInitValue(CmpLHS, Diff, Visited, &Mag);
+    // For FP comparisons, mapping the predicates to integer predicates is
+    // only sound when the compared value is proven to be an integer-valued
+    // double. Otherwise, values in a float open interval such as (0.0, 1.0)
+    // would be wrongly treated as absent between two integer ranges
+    // (e.g. "(x < 1.0) && (x > 0.0)" would be optimized to always-false).
+    //
+    // Relocating the constant to the base (CI - Diff, see getCRs) needs every
+    // reduction step to be exact too: the base proof bounds |Base| by 2^43, so
+    // with Mag below the budget every partial sum stays below 2^53. A long
+    // enough chain would otherwise round while Diff keeps counting, shifting
+    // the integer bound.
+    if (Cmp->isFPPredicate() &&
+        (!isProvenIntegerValuedFP(Base, 0) ||
+         Mag.uge(APInt(64, MaxExactChainMag.getValue()))))
+      return {nullptr, 0};
+    return {Base, IV};
   }
   return {nullptr, 0};
 }
@@ -412,6 +565,15 @@ bool CJSimpleRangeAnalysisPass::processBasicBlock(BasicBlock &BB) {
 // %0 = fadd double %n, -2.000000e+00
 // %1 = fadd double %0, -2.000000e+00
 // => %1 = fadd double %n, -4.000000e+00
+//
+// For integers this reassociation is exact modulo 2^64 (a legal refinement
+// with nsw/nuw inheritance). For strict-FP floats it is NOT generally sound:
+// (round(round(x + c1) + c2)) != round(x + c1 + c2) can differ, so the fold
+// is applied only when it is provably exact -- the base is a proven
+// integer-valued double and the accumulated |constant| stays under
+// MaxExactChainMag so every partial sum is exactly representable. See
+// InstCombine's FAddCombine, which likewise refuses such folds without
+// explicit 'reassoc'+'nsz' fast-math flags.
 bool CJSimpleRangeAnalysisPass::simplifyBinaryInst(Function &F) {
   bool Changed = false;
   SmallMapVector<Instruction *, std::pair<Value *, int64_t>, 8> DeadInsts;
@@ -420,9 +582,14 @@ bool CJSimpleRangeAnalysisPass::simplifyBinaryInst(Function &F) {
   for (auto &I : instructions(F)) {
     if (auto *BO = dyn_cast<BinaryOperator>(&I)) {
       APInt Diff(64, 0);
+      APInt Mag(64, 0);
       SmallSet<Value *, 8> Visited;
-      Value *V = getRangeFromInitValue(&I, Diff, Visited);
+      Value *V = getRangeFromInitValue(&I, Diff, Visited, &Mag);
       if (V && V != &I) {
+        if (!BO->getType()->isIntegerTy() &&
+            (!isProvenIntegerValuedFP(V, 0) ||
+             Mag.uge(APInt(64, MaxExactChainMag.getValue()))))
+          continue;
         DeadInsts[&I] = {V, Diff.getSExtValue()};
         if (BO->getType()->isIntegerTy())
           NswNuwInfo[&I] = {BO->hasNoSignedWrap(), BO->hasNoUnsignedWrap()};
@@ -430,6 +597,12 @@ bool CJSimpleRangeAnalysisPass::simplifyBinaryInst(Function &F) {
     }
   }
   for (auto [I, Info] : DeadInsts) {
+    if (!I->getType()->isIntegerTy() && Info.second == 0)
+      // A zero diff cannot be rebuilt: the ledger cannot represent -0.0
+      // and cannot tell a sign-preserving zero constant (fsub x, +0.0 ==
+      // x + (-0.0)) from cancelling non-zero constants (RN gives +0.0).
+      // Keep the original IR; it is sound as written.
+      continue;
     auto OP = I->getOpcode() == Instruction::FAdd ||
                       I->getOpcode() == Instruction::FSub
                   ? Instruction::FAdd
@@ -469,6 +642,11 @@ bool CJSimpleRangeAnalysisPass::runImpl(Function &F, LoopInfo &LI,
   bool EverChanged = false;
   EverChanged |= removeDeadBlocks(F, &DT);
   EverChanged |= simplifyBinaryInst(F);
+  // simplifyBinaryInst erased the instructions it folded, and the proofs it
+  // issued may have memoized some of them. Drop the cache so that no stale
+  // Value* key survives into the fixpoint loop.
+  ProvenIntFP.clear();
+  ProvingIntFP.clear();
   do {
     Changed = false;
     for (auto &BB : F) // Simplify RangeAnalysis
@@ -476,6 +654,8 @@ bool CJSimpleRangeAnalysisPass::runImpl(Function &F, LoopInfo &LI,
     EverChanged |= Changed;
   } while (Changed);
   BBValueCRs.clear(); // Must clear it.
+  ProvenIntFP.clear();
+  ProvingIntFP.clear();
   return EverChanged;
 }
 

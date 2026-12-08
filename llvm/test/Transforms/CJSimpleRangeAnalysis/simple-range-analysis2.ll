@@ -1,9 +1,16 @@
 ; RUN: opt -cj-simple-range-analysis -instcombine -simplifycfg -gvn -S < %s | FileCheck %s
 
+; All float comparisons and FAdd/FSub chains here are rooted at the double
+; argument %n, which is not proven integer-valued: neither the FP-to-integer
+; jump model nor the chain fold may apply, so the float computation must come
+; out unchanged under this whole pipeline.
+
 ; CHECK: bb2.i.i:
-; CHECK-NEXT: %7 = fadd double %n, -5.000000e+00
-; CHECK-NEXT: %8 = call fastcc i64 @_ZN7default3fibEd(double %7)
-; CHECK-NEXT: %9 = add i64 %8, %2
+; CHECK-NEXT: %8 = fadd double %7, -2.000000e+00
+; CHECK-NEXT: %9 = call fastcc i64 @_ZN7default3fibEd(double %8)
+; CHECK-NEXT: %10 = fadd double %7, -1.000000e+00
+; CHECK-NEXT: %11 = call fastcc i64 @_ZN7default3fibEd(double %10)
+; CHECK-NEXT: %12 = add i64 %9, %11
 ; CHECK-NEXT: br label %_ZN7default3fibEd.exit.i
 define internal fastcc i64 @_ZN7default3fibEd(double %n) #0 {
 bb0:
