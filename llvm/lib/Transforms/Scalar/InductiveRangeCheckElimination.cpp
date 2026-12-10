@@ -2024,10 +2024,10 @@ bool InductiveRangeCheckElimination::run(
     return false;
 
   LoopConstrainer LC(*L, LI, LPMAddNewLoop, LS, SE, DT, SafeIterRange.value());
-  bool Changed = CJPipeline ? optimizeNUWCompare(L, SE) : false;
-  Changed |= LC.run();
+  bool NUWChanged = CJPipeline ? optimizeNUWCompare(L, SE) : false;
+  bool Constrained = LC.run();
 
-  if (Changed) {
+  if (Constrained) {
     auto PrintConstrainedLoopInfo = [L]() {
       dbgs() << "irce: in function ";
       dbgs() << L->getHeader()->getParent()->getName() << ": ";
@@ -2050,7 +2050,7 @@ bool InductiveRangeCheckElimination::run(
     }
   }
 
-  return Changed;
+  return NUWChanged || Constrained;
 }
 
 Pass *llvm::createInductiveRangeCheckEliminationPass() {
