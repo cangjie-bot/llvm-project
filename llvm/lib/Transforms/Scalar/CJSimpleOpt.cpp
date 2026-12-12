@@ -646,51 +646,33 @@ struct ICmpOptimization {
     return false;
   }
 
+  bool edgeDominates(BranchInst *CurrentBI, BasicBlock *OriginBB,
+                     unsigned Successor) {
+    if (CurrentBI->getSuccessor(0) == CurrentBI->getSuccessor(1))
+      return false;
+    BasicBlockEdge Edge(CurrentBI->getParent(),
+                        CurrentBI->getSuccessor(Successor));
+    return DT.dominates(Edge, OriginBB);
+  }
+
+  static bool boundsAreOrdered(Value *Lower, Value *Upper, bool allowEqual) {
+    using namespace PatternMatch;
+    const APInt *Offset;
+    if (match(Upper, m_NUWAdd(m_Specific(Lower), m_APInt(Offset))) ||
+        match(Upper, m_NUWAdd(m_APInt(Offset), m_Specific(Lower))) ||
+        match(Lower, m_NUWSub(m_Specific(Upper), m_APInt(Offset))))
+      return allowEqual || !Offset->isZero();
+    return allowEqual &&
+           match(Upper, m_c_Or(m_Specific(Lower), m_APInt(Offset)));
+  }
+
   bool icmpInstMatch(BranchInst *OriginBI, BranchInst *CurrentBI) {
     using namespace PatternMatch;
     auto *ICI0 = cast<ICmpInst>(OriginBI->getCondition());
     auto *ICI1 = cast<ICmpInst>(CurrentBI->getCondition());
 
-    // If we know that OP1 and OP2 are related by a simple relation like OP2 =
-    // OP1
-    // + x (x > 0), then we can determine that OP1 < OP2.
-    auto IsLessThanEQ = [](Value *OP1, Value *OP2, bool EQ) {
-      Value *V1 = nullptr;
-      Value *V2 = nullptr;
-      if (match(OP2, m_Add(m_Value(V1), m_Value(V2))) ||
-          match(OP2, m_Or(m_Value(V1), m_Value(V2)))) {
-        // OP2 = OP1 + x, x >= 0
-        auto *CI1 = V1 == OP1 ? dyn_cast<ConstantInt>(V2) : nullptr;
-        auto *CI2 = V2 == OP1 ? dyn_cast<ConstantInt>(V1) : nullptr;
-        return (CI1 && (EQ ? CI1->getValue().isNonNegative()
-                           : CI1->getValue().isStrictlyPositive())) ||
-               (CI2 && (EQ ? CI2->getValue().isNonNegative()
-                           : CI2->getValue().isStrictlyPositive()));
-      } else if (match(OP2, m_Sub(m_Value(V1), m_Value(V2)))) {
-        // OP2 = OP1 - x, x <= 0
-        auto *CI = V1 == OP1 ? dyn_cast<ConstantInt>(V2) : nullptr;
-        return CI && (EQ ? CI->getValue().isNonPositive()
-                         : CI->getValue().isNegative());
-      }
-
-      if (match(OP1, m_Sub(m_Value(V1), m_Value(V2)))) {
-        // OP1 = OP2 - x, x >= 0
-        auto *CI = V1 == OP2 ? dyn_cast<ConstantInt>(V2) : nullptr;
-        return CI && (EQ ? CI->getValue().isNonNegative()
-                         : CI->getValue().isStrictlyPositive());
-      } else if (match(OP1, m_Add(m_Value(V1), m_Value(V2))) ||
-                 match(OP1, m_Add(m_Value(V1), m_Value(V2)))) {
-        // OP1 = OP2 + x, x <= 0
-        auto *CI1 = V1 == OP2 ? dyn_cast<ConstantInt>(V2) : nullptr;
-        auto *CI2 = V2 == OP2 ? dyn_cast<ConstantInt>(V1) : nullptr;
-        return (CI1 && (EQ ? CI1->getValue().isNonPositive()
-                           : CI1->getValue().isNegative())) ||
-               (CI2 && (EQ ? CI2->getValue().isNonPositive()
-                           : CI2->getValue().isNegative()));
-      }
-      return false;
-    };
-
+    // The origin block is known to be reached through the selected successor
+    // edge, not merely through the successor block.
     switch (ICI0->getPredicate()) {
     default:
       break;
@@ -700,37 +682,41 @@ struct ICmpOptimization {
       if (ICI1->getOperand(0) == OP) {
         bool Tag1 =
             (Pred == CmpInst::ICMP_ULT || Pred == CmpInst::ICMP_SLT) &&
-            DT.dominates(CurrentBI->getSuccessor(0), OriginBI->getParent());
+            edgeDominates(CurrentBI, OriginBI->getParent(), 0);
         bool Tag2 =
             (Pred == CmpInst::ICMP_UGE || Pred == ICmpInst::ICMP_SGE) &&
-            DT.dominates(CurrentBI->getSuccessor(1), OriginBI->getParent());
+            edgeDominates(CurrentBI, OriginBI->getParent(), 1);
         if (Tag1 || Tag2)
-          return IsLessThanEQ(ICI1->getOperand(1), ICI0->getOperand(1), true);
+          return boundsAreOrdered(ICI1->getOperand(1), ICI0->getOperand(1),
+                                  true);
         bool Tag3 =
             (Pred == CmpInst::ICMP_ULE || Pred == CmpInst::ICMP_SLE) &&
-            DT.dominates(CurrentBI->getSuccessor(0), OriginBI->getParent());
+            edgeDominates(CurrentBI, OriginBI->getParent(), 0);
         bool Tag4 =
             (Pred == CmpInst::ICMP_UGT || Pred == CmpInst::ICMP_SGT) &&
-            DT.dominates(CurrentBI->getSuccessor(1), OriginBI->getParent());
+            edgeDominates(CurrentBI, OriginBI->getParent(), 1);
         if (Tag3 || Tag4)
-          return IsLessThanEQ(ICI1->getOperand(1), ICI0->getOperand(1), false);
+          return boundsAreOrdered(ICI1->getOperand(1), ICI0->getOperand(1),
+                                  false);
       } else if (ICI1->getOperand(1) == OP) {
         bool Tag1 =
             (Pred == CmpInst::ICMP_UGT || Pred == CmpInst::ICMP_SGT) &&
-            DT.dominates(CurrentBI->getSuccessor(0), OriginBI->getParent());
+            edgeDominates(CurrentBI, OriginBI->getParent(), 0);
         bool Tag2 =
             (Pred == CmpInst::ICMP_SLE || Pred == CmpInst::ICMP_ULE) &&
-            DT.dominates(CurrentBI->getSuccessor(1), OriginBI->getParent());
+            edgeDominates(CurrentBI, OriginBI->getParent(), 1);
         if (Tag1 || Tag2)
-          return IsLessThanEQ(ICI1->getOperand(0), ICI0->getOperand(1), true);
+          return boundsAreOrdered(ICI1->getOperand(0), ICI0->getOperand(1),
+                                  true);
         bool Tag3 =
             (Pred == CmpInst::ICMP_UGE || Pred == CmpInst::ICMP_SGE) &&
-            DT.dominates(CurrentBI->getSuccessor(0), OriginBI->getParent());
+            edgeDominates(CurrentBI, OriginBI->getParent(), 0);
         bool Tag4 =
             (Pred == CmpInst::ICMP_SLT || Pred == CmpInst::ICMP_ULT) &&
-            DT.dominates(CurrentBI->getSuccessor(1), OriginBI->getParent());
+            edgeDominates(CurrentBI, OriginBI->getParent(), 1);
         if (Tag3 || Tag4)
-          return IsLessThanEQ(ICI1->getOperand(0), ICI0->getOperand(1), false);
+          return boundsAreOrdered(ICI1->getOperand(0), ICI0->getOperand(1),
+                                  false);
       }
     }
     return false;
