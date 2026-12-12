@@ -335,23 +335,50 @@ static bool containsUnconditionalCallSafepoint(Loop *L, BasicBlock *Header,
   return false;
 }
 
-/// Compute LCount * SubCount and return true only when the product fits in
+/// Compute lCount * subCount and return true only when the product fits in
 /// CountedLoopTripWidth bits.  The multiplication has to detect overflow: a
 /// plain 64-bit product wraps around (2^48 * 2^16 is 2^64, i.e. 0), which lets
 /// a long loop nest pass as a short counted loop and lose its backedge
 /// safepoints.
-static bool multiplyTripCounts(const APInt &LCount, const APInt &SubCount,
-                               APInt &SumCount) {
-  unsigned BitWidth = LCount.getBitWidth() > SubCount.getBitWidth()
-                          ? LCount.getBitWidth()
-                          : SubCount.getBitWidth();
-  bool Overflow = false;
-  APInt Product = LCount.zextOrTrunc(BitWidth)
-                      .umul_ov(SubCount.zextOrTrunc(BitWidth), Overflow);
-  if (Overflow || !Product.isIntN(CountedLoopTripWidth))
+static bool multiplyTripCounts(const APInt &lCount, const APInt &subCount,
+                               APInt &sumCount)
+{
+  unsigned bitWidth = lCount.getBitWidth() > subCount.getBitWidth()
+                          ? lCount.getBitWidth()
+                          : subCount.getBitWidth();
+  bool overflow = false;
+  APInt product = lCount.zextOrTrunc(bitWidth)
+                      .umul_ov(subCount.zextOrTrunc(bitWidth), overflow);
+  if (overflow || !product.isIntN(CountedLoopTripWidth)) {
     return false;
-  SumCount = Product;
+  }
+  sumCount = product;
   return true;
+}
+
+/// Returns true when the branch weights on pred say that the loop runs less
+/// than 1000 times on average, in which case the backedge poll can be skipped.
+static bool isShortLoopByProfile(Loop *loop, BasicBlock *pred)
+{
+  BranchInst *bi = dyn_cast<BranchInst>(pred->getTerminator());
+  if (!bi) {
+    return false;
+  }
+  MDNode *md = bi->getMetadata(LLVMContext::MD_prof);
+  if (!md) {
+    return false;
+  }
+  BasicBlock *trueBB = bi->getSuccessor(0);
+  uint32_t trueInt =
+      mdconst::extract<ConstantInt>(md->getOperand(1))->getZExtValue();
+  uint32_t falseInt =
+      mdconst::extract<ConstantInt>(md->getOperand(2))->getZExtValue();
+  // 1000: When average of loop times don't reach 1000, we will reduce
+  // safepoint on backedges.
+  if (loop->contains(trueBB)) {
+    return (trueInt / falseInt) < 1000;
+  }
+  return (falseInt / trueInt) < 1000;
 }
 
 static bool mustBeCJFiniteCountedLoop(Loop *L, ScalarEvolution *SE,
@@ -375,38 +402,24 @@ static bool mustBeCJFiniteCountedLoop(Loop *L, ScalarEvolution *SE,
   const SCEV *MaxTrips = SE->getConstantMaxBackedgeTakenCount(L);
   if (!isa<SCEVCouldNotCompute>(MaxTrips)) {
     APInt LCount = SE->getUnsignedRange(MaxTrips).getUnsignedMax();
-    if (multiplyTripCounts(LCount, MaxSubLoopCount, LoopCount))
+    if (multiplyTripCounts(LCount, MaxSubLoopCount, LoopCount)) {
       return true;
+    }
   }
 
   if (L->isLoopExiting(Pred)) {
     const SCEV *MaxExec = SE->getExitCount(L, Pred);
     if (!isa<SCEVCouldNotCompute>(MaxExec)) {
       APInt LCount = SE->getUnsignedRange(MaxExec).getUnsignedMax();
-      if (multiplyTripCounts(LCount, MaxSubLoopCount, LoopCount))
-        return true;
-    }
-    if (!CJAggressiveSafepoint)
-      return false;
-    BranchInst *BI = dyn_cast<BranchInst>(Pred->getTerminator());
-    if (!BI) {
-      return false;
-    }
-    MDNode *MD = BI->getMetadata(LLVMContext::MD_prof);
-    if (MD) {
-      BasicBlock *TrueBB = BI->getSuccessor(0);
-      uint32_t TrueInt =
-          mdconst::extract<ConstantInt>(MD->getOperand(1))->getZExtValue();
-      uint32_t FalseInt =
-          mdconst::extract<ConstantInt>(MD->getOperand(2))->getZExtValue();
-      // 1000: When average of loop times don't reach 1000, we will reduce
-      // safepoint on backedges.
-      if (L->contains(TrueBB)) {
-        if ((TrueInt / FalseInt) < 1000)
-            return true;
-      } else if ((FalseInt / TrueInt) < 1000) {
+      if (multiplyTripCounts(LCount, MaxSubLoopCount, LoopCount)) {
         return true;
       }
+    }
+    if (!CJAggressiveSafepoint) {
+      return false;
+    }
+    if (isShortLoopByProfile(L, Pred)) {
+      return true;
     }
   }
 
