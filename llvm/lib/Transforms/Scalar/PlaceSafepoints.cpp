@@ -373,12 +373,13 @@ static bool isShortLoopByProfile(Loop *loop, BasicBlock *pred)
       mdconst::extract<ConstantInt>(md->getOperand(1))->getZExtValue();
   uint32_t falseInt =
       mdconst::extract<ConstantInt>(md->getOperand(2))->getZExtValue();
-  // 1000: When average of loop times don't reach 1000, we will reduce
-  // safepoint on backedges.
+  // When the average number of loop times doesn't reach this ratio of branch
+  // weights, we will reduce safepoint on backedges.
+  const uint32_t shortLoopWeightRatio = 1000;
   if (loop->contains(trueBB)) {
-    return (trueInt / falseInt) < 1000;
+    return (trueInt / falseInt) < shortLoopWeightRatio;
   }
-  return (falseInt / trueInt) < 1000;
+  return (falseInt / trueInt) < shortLoopWeightRatio;
 }
 
 static bool mustBeCJFiniteCountedLoop(Loop *L, ScalarEvolution *SE,
