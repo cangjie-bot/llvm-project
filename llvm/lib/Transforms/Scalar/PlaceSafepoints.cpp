@@ -335,6 +335,25 @@ static bool containsUnconditionalCallSafepoint(Loop *L, BasicBlock *Header,
   return false;
 }
 
+/// Compute LCount * SubCount and return true only when the product fits in
+/// CountedLoopTripWidth bits.  The multiplication has to detect overflow: a
+/// plain 64-bit product wraps around (2^48 * 2^16 is 2^64, i.e. 0), which lets
+/// a long loop nest pass as a short counted loop and lose its backedge
+/// safepoints.
+static bool multiplyTripCounts(const APInt &LCount, const APInt &SubCount,
+                               APInt &SumCount) {
+  unsigned BitWidth = LCount.getBitWidth() > SubCount.getBitWidth()
+                          ? LCount.getBitWidth()
+                          : SubCount.getBitWidth();
+  bool Overflow = false;
+  APInt Product = LCount.zextOrTrunc(BitWidth)
+                      .umul_ov(SubCount.zextOrTrunc(BitWidth), Overflow);
+  if (Overflow || !Product.isIntN(CountedLoopTripWidth))
+    return false;
+  SumCount = Product;
+  return true;
+}
+
 static bool mustBeCJFiniteCountedLoop(Loop *L, ScalarEvolution *SE,
                                       BasicBlock *Pred, APInt &LoopCount) {
   APInt MaxSubLoopCount(64, 1);
@@ -356,22 +375,16 @@ static bool mustBeCJFiniteCountedLoop(Loop *L, ScalarEvolution *SE,
   const SCEV *MaxTrips = SE->getConstantMaxBackedgeTakenCount(L);
   if (!isa<SCEVCouldNotCompute>(MaxTrips)) {
     APInt LCount = SE->getUnsignedRange(MaxTrips).getUnsignedMax();
-    APInt SumCount(64, LCount.getZExtValue() * MaxSubLoopCount.getZExtValue());
-    if (SumCount.isIntN(CountedLoopTripWidth)) {
-      LoopCount = SumCount;
+    if (multiplyTripCounts(LCount, MaxSubLoopCount, LoopCount))
       return true;
-    }
   }
 
   if (L->isLoopExiting(Pred)) {
     const SCEV *MaxExec = SE->getExitCount(L, Pred);
     if (!isa<SCEVCouldNotCompute>(MaxExec)) {
       APInt LCount = SE->getUnsignedRange(MaxExec).getUnsignedMax();
-      APInt SumCount(64, LCount.getZExtValue() * MaxSubLoopCount.getZExtValue());
-      if (SumCount.isIntN(CountedLoopTripWidth)) {
-        LoopCount = SumCount;
+      if (multiplyTripCounts(LCount, MaxSubLoopCount, LoopCount))
         return true;
-      }
     }
     if (!CJAggressiveSafepoint)
       return false;
