@@ -598,7 +598,7 @@ private:
       auto Src = Barrier->getArgOperand(2)->stripPointerCasts();
       // 64 is 64-bit integer
       APInt Offset(DL.getIndexSizeInBits(0u), 0);
-      bool HasOffset = true;
+      bool hasOffset = true;
       StructType *ST = nullptr;
       auto Size = dyn_cast<ConstantInt>(Barrier->getArgOperand(3));
       if (auto AI = dyn_cast<AllocaInst>(Src)) {
@@ -607,7 +607,7 @@ private:
         // accumulateConstantOffset adds to Offset, so it has to start at zero.
         // Starting from the -1 sentinel shifted the checked range one byte to
         // the front and made the range cover fields that are not copied.
-        HasOffset = GEP->accumulateConstantOffset(DL, Offset);
+        hasOffset = GEP->accumulateConstantOffset(DL, Offset);
         ST = dyn_cast<StructType>(GEP->getPointerOperand()
                                       ->getType()
                                       ->getNonOpaquePointerElementType());
@@ -615,9 +615,9 @@ private:
         ST = dyn_cast<StructType>(
             Arg->getType()->getNonOpaquePointerElementType());
       } else {
-        HasOffset = false;
+        hasOffset = false;
       }
-      if (HasOffset && ST != nullptr && Size != nullptr &&
+      if (hasOffset && ST != nullptr && Size != nullptr &&
           !containsRefInStruct(ST, Offset.getSExtValue(),
                                Offset.getSExtValue() + Size->getSExtValue())) {
         replaceBarrier(Barrier);
@@ -719,26 +719,26 @@ private:
                           uint64_t CurPos) {
     bool Result = false;
     Type *ElementTy = AT->getElementType();
-    uint64_t Stride = DL.getTypeAllocSize(ElementTy).getFixedSize();
+    uint64_t stride = DL.getTypeAllocSize(ElementTy).getFixedSize();
     for (unsigned Idx = 0; Idx < AT->getNumElements(); Idx++) {
       // The scan offset has to advance by one element stride per element and
-      // each element is filtered by its own byte extent [EleBase, EleBase +
-      // Stride). Scanning every element at CurPos only ever examines the
+      // each element is filtered by its own byte extent [eleBase, eleBase +
+      // stride). Scanning every element at CurPos only ever examines the
       // layout of the first element, so references in the following elements
       // are missed.
-      uint64_t EleBase = CurPos + Idx * Stride;
-      if (EleBase + Stride <= Start)
+      uint64_t eleBase = CurPos + Idx * stride;
+      if (eleBase + stride <= Start)
         continue;
 
-      if (EleBase >= End)
+      if (eleBase >= End)
         break;
 
       if (isGCPointerType(ElementTy)) {
         return true;
       } else if (auto AST = dyn_cast<StructType>(ElementTy)) {
-        Result |= containsRefInStruct(AST, Start, End, EleBase);
+        Result |= containsRefInStruct(AST, Start, End, eleBase);
       } else if (auto EAT = dyn_cast<ArrayType>(ElementTy)) {
-        Result |= containsRefInArray(EAT, Start, End, EleBase);
+        Result |= containsRefInArray(EAT, Start, End, eleBase);
       }
     }
     return Result;
