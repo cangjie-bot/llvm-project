@@ -343,6 +343,20 @@ static bool tryInferSubType(DevirtualCallData &CallData) {
       if (ED.WhereCondFn != nullptr) {
         continue;
       }
+      if (K1.hasTypeTempate()) {
+        unsigned ArgNum = K1.getTypeArgNum();
+        if (!K0.hasTypeTempate() || ArgNum == 0 ||
+            K0.getTypeArgNum() != ArgNum)
+          continue;
+        if (K0.get(CIT_TYPE_ARG)->isNullValue() ||
+            K1.get(CIT_TYPE_ARG)->isNullValue())
+          continue;
+        bool SameArgs = true;
+        for (unsigned i = 0; i < ArgNum; ++i)
+          SameArgs &= K0.getTypeArg(i) == K1.getTypeArg(i);
+        if (!SameArgs)
+          continue;
+      }
     } else if (K1.isFunction()) {
       Result = isFunctionSubType(K0, K1);
     } else {
