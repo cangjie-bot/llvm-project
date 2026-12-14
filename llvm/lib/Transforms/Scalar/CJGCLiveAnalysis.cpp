@@ -99,7 +99,13 @@ bool findAllocaInsts(Value *V, SetVector<Value *> &BaseSet, bool HasArg) {
     } else if (auto *SI = dyn_cast<SelectInst>(Ptr)) {
       WorkList.insert(SI->getTrueValue());
       WorkList.insert(SI->getFalseValue());
-    } else if (isa<GetElementPtrInst>(Ptr) || isa<CastInst>(Ptr)) {
+    } else if (auto *GEP = dyn_cast<GetElementPtrInst>(Ptr)) {
+      // stripInBoundsOffsets() returns a non-inbounds GEP unchanged, which stops
+      // the walk before the base object is reached.  An inbounds GEP keeps the
+      // original strip, which also follows a call's returned argument.
+      WorkList.insert(GEP->isInBounds() ? Ptr->stripInBoundsOffsets()
+                                        : GEP->getPointerOperand());
+    } else if (isa<CastInst>(Ptr)) {
       WorkList.insert(Ptr->stripInBoundsOffsets());
     } else if (isa<AllocaInst>(Ptr)) {
       if (isMemoryContainsGCPtrType(Ptr->getType())) {
