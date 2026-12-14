@@ -597,24 +597,27 @@ private:
         Barrier->getIntrinsicID() == Intrinsic::cj_maybe_local_write_struct) {
       auto Src = Barrier->getArgOperand(2)->stripPointerCasts();
       // 64 is 64-bit integer
-      APInt Offset(DL.getIndexSizeInBits(0u), -1);
+      APInt Offset(DL.getIndexSizeInBits(0u), 0);
+      bool hasOffset = true;
       StructType *ST = nullptr;
       auto Size = dyn_cast<ConstantInt>(Barrier->getArgOperand(3));
       if (auto AI = dyn_cast<AllocaInst>(Src)) {
-        Offset = 0;
         ST = dyn_cast<StructType>(AI->getAllocatedType());
       } else if (auto GEP = dyn_cast<GetElementPtrInst>(Src)) {
-        if (!GEP->accumulateConstantOffset(DL, Offset))
-          Offset = -1;
+        // accumulateConstantOffset adds to Offset, so it has to start at zero.
+        // Starting from the -1 sentinel shifted the checked range one byte to
+        // the front and made the range cover fields that are not copied.
+        hasOffset = GEP->accumulateConstantOffset(DL, Offset);
         ST = dyn_cast<StructType>(GEP->getPointerOperand()
                                       ->getType()
                                       ->getNonOpaquePointerElementType());
       } else if (auto Arg = dyn_cast<Argument>(Src)) {
-        Offset = 0;
         ST = dyn_cast<StructType>(
             Arg->getType()->getNonOpaquePointerElementType());
+      } else {
+        hasOffset = false;
       }
-      if (Offset != -1 && ST != nullptr && Size != nullptr &&
+      if (hasOffset && ST != nullptr && Size != nullptr &&
           !containsRefInStruct(ST, Offset.getSExtValue(),
                                Offset.getSExtValue() + Size->getSExtValue())) {
         replaceBarrier(Barrier);
@@ -716,11 +719,26 @@ private:
                           uint64_t CurPos) {
     bool Result = false;
     Type *ElementTy = AT->getElementType();
-    if (isGCPointerType(ElementTy)) {
-      return true;
-    } else if (auto AST = dyn_cast<StructType>(ElementTy)) {
-      for (unsigned Idx = 0; Idx < AT->getNumElements(); Idx++) {
-        Result |= containsRefInStruct(AST, Start, End, CurPos);
+    uint64_t stride = DL.getTypeAllocSize(ElementTy).getFixedSize();
+    for (unsigned Idx = 0; Idx < AT->getNumElements(); Idx++) {
+      // The scan offset has to advance by one element stride per element and
+      // each element is filtered by its own byte extent [eleBase, eleBase +
+      // stride). Scanning every element at CurPos only ever examines the
+      // layout of the first element, so references in the following elements
+      // are missed.
+      uint64_t eleBase = CurPos + Idx * stride;
+      if (eleBase + stride <= Start)
+        continue;
+
+      if (eleBase >= End)
+        break;
+
+      if (isGCPointerType(ElementTy)) {
+        return true;
+      } else if (auto AST = dyn_cast<StructType>(ElementTy)) {
+        Result |= containsRefInStruct(AST, Start, End, eleBase);
+      } else if (auto EAT = dyn_cast<ArrayType>(ElementTy)) {
+        Result |= containsRefInArray(EAT, Start, End, eleBase);
       }
     }
     return Result;
@@ -732,13 +750,17 @@ private:
     bool Result = false;
     for (uint32_t STNum = 0; STNum < ST->getNumElements(); STNum++) {
       uint64_t Pos = Layout->getElementOffset(STNum) + CurPos;
-      if (Pos < Start)
+      auto ET = ST->getElementType(STNum);
+      // Filter by the byte extent [Pos, Pos + alloc size) of the field, not by
+      // its start offset: an aggregate field that starts before Start but
+      // extends into [Start, End) still has to be descended into, otherwise a
+      // reference nested inside it is missed.
+      if (Pos + DL.getTypeAllocSize(ET).getFixedSize() <= Start)
         continue;
 
       if (Pos >= End)
         return Result;
 
-      auto ET = ST->getElementType(STNum);
       if (isGCPointerType(ET)) {
         return true;
       } else if (auto EST = dyn_cast<StructType>(ET)) {
