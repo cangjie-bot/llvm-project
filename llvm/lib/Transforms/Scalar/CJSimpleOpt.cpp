@@ -15,11 +15,15 @@
 #include "llvm/Transforms/Scalar/CJSimpleOpt.h"
 
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/Triple.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/CFG.h"
+#include "llvm/Analysis/CaptureTracking.h"
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/CFG.h"
+#include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
@@ -27,6 +31,7 @@
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/SafepointIRVerifier.h"
 #include "llvm/Pass.h"
@@ -42,8 +47,10 @@ static cl::opt<bool> CJTsanSupport("cj-tsan-support-for-mutexopt", cl::Hidden,
 // Call ret opt
 struct CallRetState {
   Function *F;
+  DominatorTree &DT;
   PostDominatorTree &PDT;
-  CallRetState(Function *F, PostDominatorTree &PDT) : F(F), PDT(PDT) {}
+  CallRetState(Function *F, DominatorTree &DT, PostDominatorTree &PDT)
+      : F(F), DT(DT), PDT(PDT) {}
 
   class CallRetUnit {
   public:
@@ -144,6 +151,13 @@ struct CallRetState {
           !isPotentiallyReachable(CRU.CB, CRU.Memcpy)) {
         continue;
       }
+      // DST must live in this frame. Memory owned by the caller stays
+      // observable after this function returns, so the sret temp cannot be
+      // replaced by it.
+      Value *Base = getUnderlyingObject(CRU.DST);
+      if (!isa<AllocaInst>(Base)) {
+        continue;
+      }
       if (!isa<AllocaInst>(CRU.DST) && !isa<Argument>(CRU.DST) &&
           !isa<GetElementPtrInst>(CRU.DST)) {
         continue;
@@ -162,6 +176,19 @@ struct CallRetState {
 
       if (!scanDstUses(CRU, DstUses) ||
           CRU.DST->getType() != CRU.CallRet->getType()) {
+        continue;
+      }
+      // Even a nounwind callee can access DST through an escaped pointer
+      // while writing the return slot.
+      if (PointerMayBeCapturedBefore(Base, /*ReturnCaptures=*/true,
+                                     /*StoreCaptures=*/true, CB, &DT,
+                                     /*IncludeI=*/true))
+        continue;
+
+      // The callee writes the sret slot before it may throw. After the
+      // replacement those writes land on DST, so DST must be dead on the
+      // exception path.
+      if (!isDSTDeadOnExceptionPath(CRU, Base, DstUses)) {
         continue;
       }
       Changed |= replaceCJCallRet(CRU, GEP, Memsets);
@@ -192,6 +219,114 @@ struct CallRetState {
           continue;
         }
         return false;
+      }
+    }
+    return true;
+  }
+
+  enum Kind { KIgnore, KUse, KKill };
+
+  class DstUseClassifier {
+    const DataLayout &DL;
+    Value *Base;
+    uint64_t ObjSize;
+    int64_t DstOffset = 0;
+    Value *DstBase;
+
+    bool fullyOverwritesDST(Value *Ptr, uint64_t WriteSize) const {
+      int64_t Offset = 0;
+      if (GetPointerBaseWithConstantOffset(Ptr, Offset, DL) != DstBase ||
+          Offset > DstOffset || WriteSize < ObjSize)
+        return false;
+      return uint64_t(DstOffset) - uint64_t(Offset) <= WriteSize - ObjSize;
+    }
+
+    bool isDisjoint(Value *Ptr, uint64_t Size) const {
+      int64_t Offset = 0;
+      Value *SrcBase = GetPointerBaseWithConstantOffset(Ptr, Offset, DL);
+      if (SrcBase != DstBase)
+        return SrcBase != Base && isa<AllocaInst, GlobalVariable>(SrcBase);
+      if (Offset < DstOffset)
+        return uint64_t(DstOffset) - uint64_t(Offset) >= Size;
+      return uint64_t(Offset) - uint64_t(DstOffset) >= ObjSize;
+    }
+
+  public:
+    DstUseClassifier(const CallRetUnit &CRU, Value *Base, const DataLayout &DL)
+        : DL(DL), Base(Base),
+          ObjSize(DL.getTypeAllocSize(CRU.CallRet->getAllocatedType())),
+          DstBase(GetPointerBaseWithConstantOffset(CRU.DST, DstOffset, DL)) {}
+
+    Kind classify(Instruction *I) const {
+      if (isa<BitCastInst, AddrSpaceCastInst, GetElementPtrInst,
+              DbgInfoIntrinsic>(I) || I->isLifetimeStartOrEnd())
+        return KIgnore;
+      if (auto *SI = dyn_cast<StoreInst>(I)) {
+        Type *Ty = SI->getValueOperand()->getType();
+        if (fullyOverwritesDST(SI->getPointerOperand(), DL.getTypeStoreSize(Ty)))
+          return KKill;
+      } else if (auto *MI = dyn_cast<MemIntrinsic>(I)) {
+        auto *Len = dyn_cast<ConstantInt>(MI->getLength());
+        if (!Len || Len->getValue().getActiveBits() > 64 ||
+            !fullyOverwritesDST(MI->getRawDest(), Len->getZExtValue()))
+          return KUse;
+        // A transfer may read the old value before overwriting it.
+        auto *MT = dyn_cast<MemTransferInst>(MI);
+        if (!MT || isDisjoint(MT->getRawSource(), Len->getZExtValue()))
+          return KKill;
+      }
+      return KUse;
+    }
+  };
+
+  // Check whether DST is dead at the unwind edge of the sret call. The callee
+  // writes the sret slot before it may throw, so the replacement is safe only
+  // when no read of DST is reachable from that edge. The caller guarantees
+  // that DST lives in this frame, so only reads inside this function matter.
+  bool isDSTDeadOnExceptionPath(CallRetUnit &CRU, Value *Base,
+                                const SetVector<Value *> &DstUses) {
+    if (CRU.CB->doesNotThrow())
+      return true;
+
+    auto *II = dyn_cast<InvokeInst>(CRU.CB);
+    if (!II)
+      return true;
+
+    DstUseClassifier Classifier(CRU, Base, F->getParent()->getDataLayout());
+
+    // Only paths carrying the old value reach the worklist. Stop each path
+    // at its first full overwrite and bound the work per invoke.
+    constexpr unsigned MaxBlocks = 64;
+    unsigned RemainingInsts = 256;
+    SmallPtrSet<BasicBlock *, 16> Visited;
+    SmallVector<BasicBlock *, 16> Worklist;
+    Visited.insert(II->getUnwindDest());
+    Worklist.push_back(II->getUnwindDest());
+    while (!Worklist.empty()) {
+      BasicBlock *BB = Worklist.pop_back_val();
+      bool Killed = false;
+      for (Instruction &I : *BB) {
+        if (!RemainingInsts)
+          return false;
+        --RemainingInsts;
+        if (!DstUses.contains(&I))
+          continue;
+        Kind K = Classifier.classify(&I);
+        if (K == KUse)
+          return false;
+        if (K == KKill) {
+          Killed = true;
+          break;
+        }
+      }
+      if (Killed)
+        continue;
+      for (BasicBlock *Succ : successors(BB)) {
+        if (Visited.insert(Succ).second) {
+          if (Visited.size() > MaxBlocks)
+            return false;
+          Worklist.push_back(Succ);
+        }
       }
     }
     return true;
@@ -875,8 +1010,8 @@ static bool runImpl(Function &F, function_ref<AnalysisResults()> GetAnalysis) {
 
   Changed |= FPToSIState(F).optFPToSIThreeCmp();
   AnalysisResults AR = GetAnalysis();
-  if (AR.PDT)
-    Changed |= CallRetState(&F, *AR.PDT).optCJCallRet();
+  if (AR.DT && AR.PDT)
+    Changed |= CallRetState(&F, *AR.DT, *AR.PDT).optCJCallRet();
   if (AR.DT)
     Changed |= ICmpOptimization(F, *AR.DT).eliminateICmp();
   Changed |= ArraySizeConstantFold(F).optArraySizeConst();
