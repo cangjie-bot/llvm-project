@@ -14,11 +14,13 @@
 ; safepoint while GC stops the world.
 ; https://gitcode.com/Cangjie/llvm-project/issues/241
 
-; This test covers the first of the two multiplications, the one fed by
-; getConstantMaxBackedgeTakenCount.  The loop nest below has a single exit per
-; loop, the latch itself, so SCEV can bound the outer backedge count and the
-; first multiplication is the one that decides.  The other multiplication, fed
-; by getExitCount, is covered by cj-nested-trip-count-overflow.ll.
+; Every loop in the nest below has a single exit, the latch itself, so SCEV
+; bounds the outer backedge count exactly.  Both multiplications are reached
+; here: the one fed by getConstantMaxBackedgeTakenCount overflows, and the one
+; fed by getExitCount is then tried with the same count and overflows too, so
+; leaving either of them without overflow detection fails this test.  A nest
+; that carries an extra exit SCEV cannot count is covered by
+; cj-nested-trip-count-overflow.ll.
 
 ; The IR is what cjc emits for the following Cangjie program, compiled with
 ;   cjc v.cj -O2 --int-overflow=wrapping
