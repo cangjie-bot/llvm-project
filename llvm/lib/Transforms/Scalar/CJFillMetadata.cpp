@@ -526,13 +526,15 @@ void RefValue::getTypeInfoGVParam(Function *F, int ArgNo) {
   for (auto I = F->user_begin(), E = F->user_end(); I != E;) {
     User *U = *(I++);
     auto *GetFunc = dyn_cast<CallBase>(U);
-    if (GetFunc == nullptr) {
-      // Maybe func stored to other field. Now we can't analysis the type of
-      // param.
+    // Only a call to F tells the type of its parameter. Any other user means
+    // F's address escapes, and an indirect callee can pass any object.
+    if (GetFunc == nullptr ||
+        GetFunc->getCalledOperand()->stripPointerCasts() != F ||
+        ArgNo >= static_cast<int>(GetFunc->arg_size())) {
       TypeVec[nullptr]++;
       return;
     }
-    getTypeInfoGV(U->getOperand(ArgNo));
+    getTypeInfoGV(GetFunc->getArgOperand(ArgNo));
   }
 }
 
