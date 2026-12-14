@@ -21,6 +21,7 @@
 #include "cangjie/CodeGen/EmitPackageIR.h"
 #include "lldb/Utility/Log.h"
 #include "lldb/Utility/LLDBLog.h"
+#include "llvm/ADT/StringRef.h"
 
 using namespace Cangjie;
 using namespace AST;
@@ -112,9 +113,10 @@ void CangjieCompilerInstance::CheckTypeAndAddTy(OwnedPtr<AST::Type>& type)
     auto vaType = RawStaticCast<AST::VArrayType *>(type.get());
     auto constType = RawStaticCast<AST::ConstantType *>(vaType->constantType.get());
     auto le = RawStaticCast<AST::LitConstExpr *>(constType->constantExpr.get());
-    auto vaSize = stoll(le->stringValue);
+    int64_t vaSize = 0;
     // Max size of varray: 65536
-    if (vaSize < 0 || vaSize > 65536) {
+    if (llvm::StringRef(le->stringValue).getAsInteger(10, vaSize) ||
+        vaSize < 0 || vaSize > 65536) {
       vaSize = 0;
     }
     CheckTypeAndAddTy(vaType->typeArgument);

@@ -562,7 +562,11 @@ std::string lldb_private::formatters::GetBigIntvalue(ValueObject &value) {
   if (!array_len) {
     return "0";
   }
-  auto len = array_len->GetValueAsSigned(INT64_MAX);
+  bool success = false;
+  auto len = array_len->GetValueAsSigned(0, &success);
+  // Keep the size calculation in BigInt::ToString representable.
+  if (!success || len < 0 || len > INT64_MAX / 32 - 2)
+    return "";
   if (len == 0) {
     std::string result = std::to_string(value_int);
     if (value_negSign == 1) {
@@ -582,24 +586,42 @@ std::string lldb_private::formatters::GetBigIntvalue(ValueObject &value) {
   }
 
   auto m_elements = rawptr->GetChildMemberWithName(ConstString("elements"), true);
+  if (!m_elements)
+    return "";
   CompilerType element_type = m_elements->GetCompilerType();
+  if (!element_type.IsValid())
+    return "";
   uint64_t element_size = 4; // UInt32's size is 4.
+
+  auto start = m_start->GetValueAsSigned(0, &success);
+  addr_t base_addr = m_elements->GetAddressOf();
+  if (!success || start < 0 || base_addr == LLDB_INVALID_ADDRESS ||
+      static_cast<uint64_t>(start) >
+          (UINT64_MAX - base_addr) / element_size ||
+      static_cast<uint64_t>(len) >
+          (UINT64_MAX - base_addr) / element_size - start)
+    return "";
 
   std::vector<uint32_t> big_intArr;
   for (size_t idx = 0; idx < len; idx++) {
-    addr_t addr = m_elements->GetAddressOf() + (m_start->GetValueAsUnsigned(0) + idx) * element_size;
+    addr_t addr = base_addr + (static_cast<uint64_t>(start) + idx) * element_size;
     ValueObjectSP valobj_sp(
       ValueObject::CreateValueObjectFromAddress("tmp", addr, m_elements->GetExecutionContextRef(), element_type));
 
-    if (valobj_sp)
-      valobj_sp->SetSyntheticChildrenGenerated(true);
+    if (!valobj_sp)
+      return "";
+    valobj_sp->SetSyntheticChildrenGenerated(true);
 
     if (valobj_sp->IsPointerType()) {
       Status error;
       valobj_sp = valobj_sp->Dereference(error);
+      if (error.Fail() || !valobj_sp)
+        return "";
       valobj_sp->SetName(ConstString(valobj_sp->GetName().GetStringRef().ltrim('*').str()));
     }
-    auto tmpU32 = valobj_sp->GetValueAsUnsigned(UINT32_MAX);
+    auto tmpU32 = valobj_sp->GetValueAsUnsigned(0, &success);
+    if (!success || tmpU32 > UINT32_MAX)
+      return "";
     big_intArr.emplace_back(tmpU32);
   }
   auto bigint = BigInt(value_int, big_intArr, len, value_negSign);
@@ -618,20 +640,25 @@ public:
     DecimalToString(int32_t scale, int64_t precision, std::string bigInt, int64_t sign)
         : _scale(scale), _precision(precision), _bigInt(bigInt), _sign(sign) {}
   std::string ToString() {
+    if (_bigInt.empty())
+      return "";
     if (_scale < 0) {
       if (_sign == 0) {
         return "0";
       }
-      std::string decimalStrArr(_bigInt.length() - _scale, '0');
-      decimalStrArr = _bigInt + decimalStrArr;
-      return decimalStrArr;
-    }
-    if (_scale > INT32_MAX) {
-      return "";
+      const auto zeros = static_cast<uint64_t>(-int64_t(_scale));
+      const auto max_size = _bigInt.max_size();
+      if (zeros > max_size ||
+          _bigInt.size() > (max_size - zeros) / 2)
+        return "";
+      // Preserve the existing negative-scale summary representation.
+      return _bigInt + std::string(_bigInt.size() + zeros, '0');
     }
     std::string unscaleValStrArr = _bigInt;
     // scale value bigger than 0, need insert decimal point to corresponding position.
     // precision is bigger than 0 and scale range [0, Int32.Max]
+    if (_precision < INT64_MIN + int64_t(_scale))
+      return "";
     auto decimalPointIndex = _precision - _scale;
     std::string decimalStrArr(unscaleValStrArr);
     if (decimalPointIndex == 0) {
@@ -643,6 +670,11 @@ public:
         decimalStrArr.insert(1, 1, '.');
       }
     } else if (decimalPointIndex > 0) {
+      size_t index = static_cast<size_t>(decimalPointIndex) +
+                     (unscaleValStrArr[0] == '-' ? 1 : 0);
+      if (index > decimalStrArr.size() ||
+          decimalStrArr.size() == decimalStrArr.max_size())
+        return "";
       if (unscaleValStrArr[0] == '-') {
         decimalStrArr.insert(decimalPointIndex + 1, 1, '.');
       } else {
@@ -650,19 +682,25 @@ public:
       }
     } else {
       // decimalPointIndex less than 0, decimal point in the left of bigint value.
-      // when decimalPointIndex less than 0, it's range [-Int32.Max, 0], abs will nerver overflow.
-      std::string temp(unscaleValStrArr.size() + abs(decimalPointIndex) + 3, '0');
+      const uint64_t distance = uint64_t(-(decimalPointIndex + 1)) + 1;
+      const auto max_size = unscaleValStrArr.max_size();
+      if (max_size < 3 || distance > max_size - 3)
+        return "";
+      size_t padding = static_cast<size_t>(distance) + 3;
+      if (unscaleValStrArr.size() > max_size - padding)
+        return "";
+      std::string temp(unscaleValStrArr.size() + padding, '0');
       decimalStrArr = temp;
       if (unscaleValStrArr[0] == '-') {
         decimalStrArr[0] = '-';
         decimalStrArr[2] = '.'; // Index 2.
         for (int64_t i = 1; i < unscaleValStrArr.size(); i++) {
-          decimalStrArr[abs(decimalPointIndex) + 3 + i] = unscaleValStrArr[i]; // Offset 3.
+          decimalStrArr[distance + 3 + i] = unscaleValStrArr[i]; // Offset 3.
         }
       } else {
         decimalStrArr[1] = '.';
         for (int64_t i = 0; i < unscaleValStrArr.size(); i++) {
-          decimalStrArr[abs(decimalPointIndex) + 2 + i] = unscaleValStrArr[i]; // Offset 2.
+          decimalStrArr[distance + 2 + i] = unscaleValStrArr[i]; // Offset 2.
         }
       }
     }
@@ -697,15 +735,26 @@ bool lldb_private::formatters::DecimalSummaryProvider(ValueObject &valobj, Strea
   if (!scale || !precision || !value || !sign) {
     return false;
   }
-  auto dscale = scale->GetValueAsSigned(INT64_MAX);
+  bool success = false;
+  auto dscale = scale->GetValueAsSigned(0, &success);
+  if (!success || dscale < INT32_MIN || dscale > INT32_MAX)
+    return false;
   std::string unscaleValStrArr = GetBigIntvalue(*value.get());
+  if (unscaleValStrArr.empty())
+    return false;
   if (dscale == 0) {
     stream.Printf("%s", unscaleValStrArr.c_str());
     return true;
   }
-  auto dsign = sign->GetValueAsSigned(INT64_MAX);
-  auto dprecision = precision->GetValueAsSigned(INT64_MAX);
+  auto dsign = sign->GetValueAsSigned(0, &success);
+  if (!success)
+    return false;
+  auto dprecision = precision->GetValueAsSigned(0, &success);
+  if (!success)
+    return false;
   std::string tmp = DecimalToString(dscale, dprecision, unscaleValStrArr, dsign).ToString();
+  if (tmp.empty())
+    return false;
   stream.Printf("%s", tmp.c_str());
   return true;
 }

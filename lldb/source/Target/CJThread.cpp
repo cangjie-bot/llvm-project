@@ -667,7 +667,19 @@ bool CJThread::WaitUntilCJThreadScheduled(Target &target, lldb::CJThreadSP selec
 
   do {
     StreamString stream_after_resume;
-    process_sp->ResumeSynchronous(&stream_after_resume);
+    error = process_sp->ResumeSynchronous(&stream_after_resume);
+    if (error.Fail())
+      return false;
+
+    const auto state = process_sp->GetState();
+    if (state == lldb::eStateExited || state == lldb::eStateDetached ||
+        state == lldb::eStateInvalid || state == lldb::eStateCrashed ||
+        state == lldb::eStateUnloaded) {
+      error.SetErrorString(
+          "process exited, detached, crashed, unloaded or became invalid while "
+          "waiting for cjthread");
+      return false;
+    }
     lldb::ThreadSP sel_thread = process_sp->GetThreadList().GetSelectedThread();
     if (!sel_thread)
       continue;
