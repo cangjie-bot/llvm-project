@@ -43,6 +43,12 @@
 ; 32-bit counted loop width.  Before the fix the outer backedge (bb6) got no
 ; poll at all.
 ;
+; The array access keeps a bounds check inside the nest, so the outer loop has
+; an exit whose count SCEV cannot compute.  getConstantMaxBackedgeTakenCount
+; gives up on that, and the second multiplication, the one fed by getExitCount,
+; is the one that decides here.  The first multiplication is covered by
+; cj-nested-trip-count-overflow-max-backedge.ll.
+;
 ; Only the functions that have nothing to do with the loop nest were dropped,
 ; together with the debug info; the loop nest itself is untouched.
 
