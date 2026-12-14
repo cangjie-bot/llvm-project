@@ -26,6 +26,7 @@
 #include "llvm/Analysis/CallGraphSCCPass.h"
 #include "llvm/Analysis/DomTreeUpdater.h"
 #include "llvm/Analysis/LazyCallGraph.h"
+#include "llvm/Analysis/Loads.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
@@ -1505,6 +1506,40 @@ Value *getObjectVal(Instruction &I) {
   return nullptr;
 }
 
+// A loop header PHI may keep an object alive across the next allocation.
+// Trace pointer operands within the loop: this excludes the initial value
+// and loop-invariant objects without relying on the other incoming edges.
+static void visitLoopCarriedAllocs(PHINode &PN, LoopInfo &LI,
+                                   function_ref<void(Instruction *)> Visit) {
+  Loop *L = LI.getLoopFor(PN.getParent());
+  if (!L || L->getHeader() != PN.getParent() || !PN.getType()->isPointerTy())
+    return;
+
+  SmallVector<Value *> Worklist{&PN};
+  SmallDenseSet<Instruction *> Visited;
+  while (!Worklist.empty()) {
+    auto *I = dyn_cast<Instruction>(Worklist.pop_back_val());
+    if (!I || !L->contains(I) || !Visited.insert(I).second)
+      continue;
+    if (getObjectVal(*I)) {
+      Visit(I);
+      continue;
+    }
+    // Prefer a locally forwarded reference. Otherwise conservatively follow
+    // the address (for example, a reference field pointing back to its owner).
+    if (auto *Load = dyn_cast<LoadInst>(I)) {
+      auto From = Load->getIterator();
+      if (Value *V = FindAvailableLoadedValue(Load, Load->getParent(), From)) {
+        Worklist.push_back(V);
+        continue;
+      }
+    }
+    for (Value *Op : I->operands())
+      if (Op->getType()->isPointerTy())
+        Worklist.push_back(Op);
+  }
+}
+
 #ifndef NDEBUG
 void doPrintFuncObjects(SmallVectorImpl<ObjectLocation *> &AllLocations) {
   for (unsigned i = 0; i < AllLocations.size(); i++) {
@@ -2113,6 +2148,14 @@ public:
     for (unsigned Idx = 0; Idx < PI.getNumIncomingValues(); Idx++) {
       updateLoc(Loc, PI.getIncomingValue(Idx));
     }
+    LoopInfo &LI = LookupLoopInfo(*PI.getFunction());
+    visitLoopCarriedAllocs(PI, LI, [this, &PI](Instruction *I) {
+      auto *Source = getOrCreateLocation(I);
+      Source->Escaped = true;
+      Source->EscapedInst = &PI;
+      Source->EscapeState |= EscapeLoop;
+      escapeHeap(*Source);
+    });
     enqueueUsers(&PI);
   }
 
@@ -3945,6 +3988,9 @@ public:
     if (!PN.getType()->isPointerTy()) {
       return;
     }
+    visitLoopCarriedAllocs(PN, *LI, [this, &PN](Instruction *I) {
+      setEscaped(GCPtr::create(I, *this, LI), PN.getParent());
+    });
     GCPtr *P = GCPtr::create(&PN, *this, LI);
     unsigned LD = P->LoopDepth;
     bool NeedEscapeInnerLoop = false;
