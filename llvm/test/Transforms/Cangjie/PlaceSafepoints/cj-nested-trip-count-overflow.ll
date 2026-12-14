@@ -48,8 +48,8 @@
 ; still bounds the loop, because it only needs the exits that dominate the
 ; latch, so the first multiplication is reached here as well: it overflows, and
 ; the second multiplication, fed by getExitCount, is then tried with the same
-; count and overflows too.  A nest whose loops have a single exit each is
-; covered by cj-nested-trip-count-overflow-max-backedge.ll.
+; count and overflows too.  Leaving either of them without overflow detection
+; fails this test.
 ;
 ; Only the functions that have nothing to do with the loop nest were dropped,
 ; together with the debug info; the loop nest itself is untouched.
