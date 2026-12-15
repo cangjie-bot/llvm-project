@@ -291,7 +291,7 @@ Status PlatformOHOS::PutFile(const FileSpec &source,
         destination_spec.GetCString(false));
   }
 
-  HdcClient hdc(m_device_id);
+  HdcClient hdc(m_connect_addr, m_device_id);
   Status error = hdc.SendFile(source, destination_spec);
   return error;
 }

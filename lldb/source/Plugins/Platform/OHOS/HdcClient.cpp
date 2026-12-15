@@ -600,6 +600,8 @@ Status HdcClient::RecvFile(const FileSpec &src, const FileSpec &dst) {
   if (EC)
     return Status("Unable to open local file %s", local_file_path.c_str());
 
+  llvm::raw_fd_ostream dst_file(dst_file_fd, true);
+
   std::stringstream cmd;
   cmd << "file recv remote -m";
   cmd << " " << EscapeHdcPath(src.GetPath()) << " " << EscapeHdcPath(dst.GetPath());
@@ -612,8 +614,6 @@ Status HdcClient::RecvFile(const FileSpec &src, const FileSpec &dst) {
   error = FileCheck(dst_file_fd, all_size);
   if (error.Fail())
     return error;
-
-  llvm::raw_fd_ostream dst_file(dst_file_fd, true);
 
   std::vector<char> buf;
   while (cur_size < all_size) {
