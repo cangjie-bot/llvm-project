@@ -655,15 +655,28 @@ struct ICmpOptimization {
     return DT.dominates(Edge, OriginBB);
   }
 
-  static bool boundsAreOrdered(Value *Lower, Value *Upper, bool allowEqual) {
+  static bool boundsAreOrdered(Value *Lower, Value *Upper, bool AllowEqual) {
     using namespace PatternMatch;
     const APInt *Offset;
     if (match(Upper, m_NUWAdd(m_Specific(Lower), m_APInt(Offset))) ||
         match(Upper, m_NUWAdd(m_APInt(Offset), m_Specific(Lower))) ||
         match(Lower, m_NUWSub(m_Specific(Upper), m_APInt(Offset))))
-      return allowEqual || !Offset->isZero();
-    return allowEqual &&
+      return AllowEqual || !Offset->isZero();
+    return AllowEqual &&
            match(Upper, m_c_Or(m_Specific(Lower), m_APInt(Offset)));
+  }
+
+  // The selected signed edge can prove either "OP < Lower" or
+  // "OP <= Lower". A nonnegative OP and a strictly smaller Upper then prove
+  // the target unsigned "OP < Upper".
+  static bool signedBoundsAreOrdered(Value *Lower, Value *Upper) {
+    using namespace PatternMatch;
+    const APInt *Offset;
+    if (match(Lower, m_NSWAdd(m_Specific(Upper), m_APInt(Offset))) ||
+        match(Lower, m_NSWAdd(m_APInt(Offset), m_Specific(Upper))))
+      return Offset->isNegative();
+    return match(Lower, m_NUWSub(m_Specific(Upper), m_APInt(Offset))) &&
+           Offset->isStrictlyPositive();
   }
 
   bool icmpInstMatch(BranchInst *OriginBI, BranchInst *CurrentBI) {
@@ -680,6 +693,8 @@ struct ICmpOptimization {
       Value *OP = ICI0->getOperand(0);
       auto Pred = ICI1->getPredicate();
       if (ICI1->getOperand(0) == OP) {
+        Value *Lower = ICI1->getOperand(1);
+        Value *Upper = ICI0->getOperand(1);
         bool Tag1 =
             (Pred == CmpInst::ICMP_ULT || Pred == CmpInst::ICMP_SLT) &&
             edgeDominates(CurrentBI, OriginBI->getParent(), 0);
@@ -687,8 +702,9 @@ struct ICmpOptimization {
             (Pred == CmpInst::ICMP_UGE || Pred == ICmpInst::ICMP_SGE) &&
             edgeDominates(CurrentBI, OriginBI->getParent(), 1);
         if (Tag1 || Tag2)
-          return boundsAreOrdered(ICI1->getOperand(1), ICI0->getOperand(1),
-                                  true);
+          return boundsAreOrdered(Lower, Upper, true) ||
+                 (CmpInst::isSigned(Pred) &&
+                  signedBoundsAreOrdered(Lower, Upper));
         bool Tag3 =
             (Pred == CmpInst::ICMP_ULE || Pred == CmpInst::ICMP_SLE) &&
             edgeDominates(CurrentBI, OriginBI->getParent(), 0);
@@ -696,9 +712,12 @@ struct ICmpOptimization {
             (Pred == CmpInst::ICMP_UGT || Pred == CmpInst::ICMP_SGT) &&
             edgeDominates(CurrentBI, OriginBI->getParent(), 1);
         if (Tag3 || Tag4)
-          return boundsAreOrdered(ICI1->getOperand(1), ICI0->getOperand(1),
-                                  false);
+          return boundsAreOrdered(Lower, Upper, false) ||
+                 (CmpInst::isSigned(Pred) &&
+                  signedBoundsAreOrdered(Lower, Upper));
       } else if (ICI1->getOperand(1) == OP) {
+        Value *Lower = ICI1->getOperand(0);
+        Value *Upper = ICI0->getOperand(1);
         bool Tag1 =
             (Pred == CmpInst::ICMP_UGT || Pred == CmpInst::ICMP_SGT) &&
             edgeDominates(CurrentBI, OriginBI->getParent(), 0);
@@ -706,8 +725,9 @@ struct ICmpOptimization {
             (Pred == CmpInst::ICMP_SLE || Pred == CmpInst::ICMP_ULE) &&
             edgeDominates(CurrentBI, OriginBI->getParent(), 1);
         if (Tag1 || Tag2)
-          return boundsAreOrdered(ICI1->getOperand(0), ICI0->getOperand(1),
-                                  true);
+          return boundsAreOrdered(Lower, Upper, true) ||
+                 (CmpInst::isSigned(Pred) &&
+                  signedBoundsAreOrdered(Lower, Upper));
         bool Tag3 =
             (Pred == CmpInst::ICMP_UGE || Pred == CmpInst::ICMP_SGE) &&
             edgeDominates(CurrentBI, OriginBI->getParent(), 0);
@@ -715,8 +735,9 @@ struct ICmpOptimization {
             (Pred == CmpInst::ICMP_SLT || Pred == CmpInst::ICMP_ULT) &&
             edgeDominates(CurrentBI, OriginBI->getParent(), 1);
         if (Tag3 || Tag4)
-          return boundsAreOrdered(ICI1->getOperand(0), ICI0->getOperand(1),
-                                  false);
+          return boundsAreOrdered(Lower, Upper, false) ||
+                 (CmpInst::isSigned(Pred) &&
+                  signedBoundsAreOrdered(Lower, Upper));
       }
     }
     return false;

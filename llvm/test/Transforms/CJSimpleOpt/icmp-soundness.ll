@@ -166,3 +166,269 @@ then:
 exit:
   ret i1 false
 }
+
+; Model the checked induction variable in std.sort.unstableSort. The overflow
+; edge exits the loop, so the index starts at zero and stays nonnegative.
+; CHECK-LABEL: @signed_loop_bound(
+; CHECK: body:
+; CHECK: br i1 true, label %advance, label %exit
+define void @signed_loop_bound(i64 %size) {
+entry:
+  %last = add nsw i64 %size, -1
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %advance ]
+  %more = icmp slt i64 %i, %last
+  br i1 %more, label %body, label %exit
+body:
+  %in.bounds = icmp ult i64 %i, %size
+  br i1 %in.bounds, label %advance, label %exit
+advance:
+  %sum = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 %i, i64 1)
+  %next = extractvalue { i64, i1 } %sum, 0
+  %overflow = extractvalue { i64, i1 } %sum, 1
+  br i1 %overflow, label %exit, label %loop
+exit:
+  ret void
+}
+
+declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)
+
+; A nuw subtraction gives the same strict upper bound without wrapping.
+; CHECK-LABEL: @signed_sub_nuw_bound(
+; CHECK: br i1 true, label %then, label %exit
+define i1 @signed_sub_nuw_bound(i8 %size) {
+entry:
+  %last = sub nuw i8 %size, 1
+  %more = icmp slt i8 3, %last
+  br i1 %more, label %body, label %exit
+body:
+  %in.bounds = icmp ult i8 3, %size
+  br i1 %in.bounds, label %then, label %exit
+then:
+  ret i1 true
+exit:
+  ret i1 false
+}
+
+; The add nsw relation is recognized with the constant on either operand.
+; CHECK-LABEL: @signed_commuted_add_nsw(
+; CHECK: br i1 true, label %then, label %exit
+define i1 @signed_commuted_add_nsw(i8 %size) {
+entry:
+  %last = add nsw i8 -1, %size
+  %more = icmp slt i8 3, %last
+  br i1 %more, label %body, label %exit
+body:
+  %in.bounds = icmp ult i8 3, %size
+  br i1 %in.bounds, label %then, label %exit
+then:
+  ret i1 true
+exit:
+  ret i1 false
+}
+
+; A reversed signed comparison on its true edge also proves the unsigned bound.
+; CHECK-LABEL: @signed_reverse_true_edge(
+; CHECK: br i1 true, label %then, label %exit
+define i1 @signed_reverse_true_edge(i8 %size) {
+entry:
+  %last = add nsw i8 %size, -1
+  %more = icmp sge i8 %last, 3
+  br i1 %more, label %body, label %exit
+body:
+  %in.bounds = icmp ult i8 3, %size
+  br i1 %in.bounds, label %then, label %exit
+then:
+  ret i1 true
+exit:
+  ret i1 false
+}
+
+; The equivalent reversed comparison uses its false edge.
+; CHECK-LABEL: @signed_reverse_false_edge(
+; CHECK: br i1 true, label %then, label %exit
+define i1 @signed_reverse_false_edge(i8 %size) {
+entry:
+  %last = add nsw i8 %size, -1
+  %more = icmp slt i8 %last, 3
+  br i1 %more, label %exit, label %body
+body:
+  %in.bounds = icmp ult i8 3, %size
+  br i1 %in.bounds, label %then, label %exit
+then:
+  ret i1 true
+exit:
+  ret i1 false
+}
+
+; The false edge of a strict ordered comparison also gives an upper bound.
+; CHECK-LABEL: @signed_op0_sge_false(
+; CHECK: br i1 true, label %then, label %exit
+define i1 @signed_op0_sge_false(i8 %size) {
+entry:
+  %last = add nsw i8 %size, -1
+  %more = icmp sge i8 3, %last
+  br i1 %more, label %exit, label %body
+body:
+  %in.bounds = icmp ult i8 3, %size
+  br i1 %in.bounds, label %then, label %exit
+then:
+  ret i1 true
+exit:
+  ret i1 false
+}
+
+; A non-strict true edge uses the strict signed bound relation.
+; CHECK-LABEL: @signed_op0_sle_true(
+; CHECK: br i1 true, label %then, label %exit
+define i1 @signed_op0_sle_true(i8 %size) {
+entry:
+  %last = add nsw i8 %size, -1
+  %more = icmp sle i8 3, %last
+  br i1 %more, label %body, label %exit
+body:
+  %in.bounds = icmp ult i8 3, %size
+  br i1 %in.bounds, label %then, label %exit
+then:
+  ret i1 true
+exit:
+  ret i1 false
+}
+
+; The false edge of a non-strict comparison also proves the unsigned bound.
+; CHECK-LABEL: @signed_op0_sgt_false(
+; CHECK: br i1 true, label %then, label %exit
+define i1 @signed_op0_sgt_false(i8 %size) {
+entry:
+  %last = add nsw i8 %size, -1
+  %more = icmp sgt i8 3, %last
+  br i1 %more, label %exit, label %body
+body:
+  %in.bounds = icmp ult i8 3, %size
+  br i1 %in.bounds, label %then, label %exit
+then:
+  ret i1 true
+exit:
+  ret i1 false
+}
+
+; The reversed strict comparison uses its true edge.
+; CHECK-LABEL: @signed_reverse_sgt_true(
+; CHECK: br i1 true, label %then, label %exit
+define i1 @signed_reverse_sgt_true(i8 %size) {
+entry:
+  %last = add nsw i8 %size, -1
+  %more = icmp sgt i8 %last, 3
+  br i1 %more, label %body, label %exit
+body:
+  %in.bounds = icmp ult i8 3, %size
+  br i1 %in.bounds, label %then, label %exit
+then:
+  ret i1 true
+exit:
+  ret i1 false
+}
+
+; The reversed non-strict comparison uses its false edge.
+; CHECK-LABEL: @signed_reverse_sle_false(
+; CHECK: br i1 true, label %then, label %exit
+define i1 @signed_reverse_sle_false(i8 %size) {
+entry:
+  %last = add nsw i8 %size, -1
+  %more = icmp sle i8 %last, 3
+  br i1 %more, label %exit, label %body
+body:
+  %in.bounds = icmp ult i8 3, %size
+  br i1 %in.bounds, label %then, label %exit
+then:
+  ret i1 true
+exit:
+  ret i1 false
+}
+
+; A signed ordering relation cannot be used with an unsigned predicate.
+; For size == 0, last is UINT8_MAX while signed last is -1.
+; CHECK-LABEL: @signed_unsigned_predicate(
+; CHECK: br i1 %in.bounds, label %then, label %exit
+define i1 @signed_unsigned_predicate(i8 %size) {
+entry:
+  %last = add nsw i8 %size, -1
+  %not.less = icmp ugt i8 3, %last
+  br i1 %not.less, label %exit, label %body
+body:
+  %in.bounds = icmp ult i8 3, %size
+  br i1 %in.bounds, label %then, label %exit
+then:
+  ret i1 true
+exit:
+  ret i1 false
+}
+
+; A positive nsw offset makes the intermediate bound larger than size.
+; CHECK-LABEL: @signed_positive_add_nsw(
+; CHECK: br i1 %in.bounds, label %then, label %exit
+define i1 @signed_positive_add_nsw(i8 %size) {
+entry:
+  %last = add nsw i8 %size, 1
+  %more = icmp slt i8 3, %last
+  br i1 %more, label %body, label %exit
+body:
+  %in.bounds = icmp ult i8 3, %size
+  br i1 %in.bounds, label %then, label %exit
+then:
+  ret i1 true
+exit:
+  ret i1 false
+}
+
+; A wrapping add cannot establish a narrower upper bound.
+; CHECK-LABEL: @signed_add_without_nsw(
+; CHECK: br i1 %in.bounds, label %then, label %exit
+define i1 @signed_add_without_nsw(i8 %size) {
+entry:
+  %last = add i8 %size, -1
+  %more = icmp slt i8 3, %last
+  br i1 %more, label %body, label %exit
+body:
+  %in.bounds = icmp ult i8 3, %size
+  br i1 %in.bounds, label %then, label %exit
+then:
+  ret i1 true
+exit:
+  ret i1 false
+}
+
+; A wrapping subtraction cannot establish a narrower upper bound.
+; CHECK-LABEL: @signed_sub_without_nuw(
+; CHECK: br i1 %in.bounds, label %then, label %exit
+define i1 @signed_sub_without_nuw(i8 %size) {
+entry:
+  %last = sub i8 %size, 1
+  %more = icmp slt i8 3, %last
+  br i1 %more, label %body, label %exit
+body:
+  %in.bounds = icmp ult i8 3, %size
+  br i1 %in.bounds, label %then, label %exit
+then:
+  ret i1 true
+exit:
+  ret i1 false
+}
+
+; A zero offset does not create a narrower signed bound.
+; CHECK-LABEL: @signed_zero_offset(
+; CHECK: br i1 %in.bounds, label %then, label %exit
+define i1 @signed_zero_offset(i8 %size) {
+entry:
+  %last = add nsw i8 %size, 0
+  %more = icmp slt i8 3, %last
+  br i1 %more, label %body, label %exit
+body:
+  %in.bounds = icmp ult i8 3, %size
+  br i1 %in.bounds, label %then, label %exit
+then:
+  ret i1 true
+exit:
+  ret i1 false
+}
