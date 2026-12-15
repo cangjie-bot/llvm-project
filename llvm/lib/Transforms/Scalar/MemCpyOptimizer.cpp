@@ -12,6 +12,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Scalar/MemCpyOptimizer.h"
+#include "llvm/Transforms/Scalar/CJGCInstrReplace.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/None.h"
 #include "llvm/ADT/STLExtras.h"
@@ -386,6 +387,13 @@ Instruction *MemCpyOptPass::tryMergingIntoMemset(Instruction *StartInst,
     if (DL.getTypeStoreSize(SI->getOperand(0)->getType()).isScalable())
       return nullptr;
 
+  // A Cangjie write barrier has to stay a store: cj-gcinstr-restore rebuilds
+  // it afterwards, and a memset would drop the SATB record of the references
+  // the barrier overwrites.
+  if (auto *SI = dyn_cast<StoreInst>(StartInst))
+    if (isCangjieWriteBarrierStore(SI))
+      return nullptr;
+
   // Okay, so we now have a single store that can be splatable.  Scan to find
   // all subsequent stores of the same value to offset from the same pointer.
   // Join these together into ranges, so we can decide whether contiguous blocks
@@ -431,6 +439,11 @@ Instruction *MemCpyOptPass::tryMergingIntoMemset(Instruction *StartInst,
     if (auto *NextStore = dyn_cast<StoreInst>(BI)) {
       // If this is a store, see if we can merge it in.
       if (!NextStore->isSimple()) break;
+
+      // The scan is shared by the store-start and the memset-start path, so
+      // a plain store or a memset must not swallow a following write barrier
+      // store either.
+      if (isCangjieWriteBarrierStore(NextStore)) break;
 
       Value *StoredVal = NextStore->getValueOperand();
 
@@ -667,6 +680,12 @@ bool MemCpyOptPass::processStore(StoreInst *SI, BasicBlock::iterator &BBI) {
   // conservatively expand !nontemporal memset calls back to sequences of
   // store instructions (effectively undoing the merging).
   if (SI->getMetadata(LLVMContext::MD_nontemporal))
+    return false;
+
+  // Same for the Cangjie write barrier: it is rebuilt from this store by
+  // cj-gcinstr-restore, and none of the transforms below can carry it over to
+  // a memset or a memcpy.
+  if (isCangjieWriteBarrierStore(SI))
     return false;
 
   const DataLayout &DL = SI->getModule()->getDataLayout();
