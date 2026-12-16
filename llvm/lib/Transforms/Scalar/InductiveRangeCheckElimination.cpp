@@ -1891,7 +1891,12 @@ InductiveRangeCheckElimination::isProfitableToTransform(const Loop &L,
   return true;
 }
 
-// a + b ult c, a >= 0, a + b nuw => a ult select(b <= c, c - b, 0)
+// a + b ult c, a >= 0, a + b nuw => a ult select(b ule c, c - b, 0)
+// The comparison guarding "c - b" has to be unsigned.  For a b that is greater
+// than c in the unsigned sense (a negative b, say) "a + b" only gets below c by
+// wrapping, which the nuw flag rules out, so the check always fails there.  A
+// signed comparison would select "c - b" and turn the failing check into a
+// passing one.
 static bool optimizeNUWCompare(Loop *L, ScalarEvolution &SE) {
   bool Changed = false;
   for (auto *BB : L->getBlocks()) {
@@ -1918,7 +1923,7 @@ static bool optimizeNUWCompare(Loop *L, ScalarEvolution &SE) {
       continue;
 
     IRBuilder<> IRB(L->getLoopPreheader()->getTerminator());
-    auto *ICI0 = IRB.CreateICmp(CmpInst::Predicate::ICMP_SLE, OP1, RHS);
+    auto *ICI0 = IRB.CreateICmp(CmpInst::Predicate::ICMP_ULE, OP1, RHS);
     auto *SubI = IRB.CreateSub(RHS, OP1);
     auto *SI =
         IRB.CreateSelect(ICI0, SubI, ConstantInt::get(IRB.getInt64Ty(), 0));
