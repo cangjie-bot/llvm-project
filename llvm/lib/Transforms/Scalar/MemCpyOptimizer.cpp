@@ -387,13 +387,6 @@ Instruction *MemCpyOptPass::tryMergingIntoMemset(Instruction *StartInst,
     if (DL.getTypeStoreSize(SI->getOperand(0)->getType()).isScalable())
       return nullptr;
 
-  // A Cangjie write barrier has to stay a store: cj-gcinstr-restore rebuilds
-  // it afterwards, and a memset would drop the SATB record of the references
-  // the barrier overwrites.
-  if (auto *SI = dyn_cast<StoreInst>(StartInst))
-    if (isCangjieWriteBarrierStore(SI))
-      return nullptr;
-
   // Okay, so we now have a single store that can be splatable.  Scan to find
   // all subsequent stores of the same value to offset from the same pointer.
   // Join these together into ranges, so we can decide whether contiguous blocks
