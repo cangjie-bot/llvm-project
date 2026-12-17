@@ -40,6 +40,14 @@ private:
   SmallDenseMap<Intrinsic::ID, SmallVector<CallBase *, 4> *> GCInstrDispatchMap;
 };
 
+class StoreInst;
+
+/// Return true if \p SI is a Cangjie write barrier, i.e. cj-gcinstr-restore
+/// turns it back into a cj_gcwrite_ref call. Such a store has to stay a store:
+/// folding it into a memset or memcpy would drop the barrier, and with it the
+/// SATB record of the reference it overwrites.
+bool isCangjieWriteBarrierStore(const StoreInst *SI);
+
 } // end namespace llvm
 
 #endif // LLVM_TRANSFORMS_CJ_GC_INSTR_REPLACE_H

@@ -12,6 +12,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Scalar/MemCpyOptimizer.h"
+#include "llvm/Transforms/Scalar/CJGCInstrReplace.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/None.h"
 #include "llvm/ADT/STLExtras.h"
@@ -432,6 +433,11 @@ Instruction *MemCpyOptPass::tryMergingIntoMemset(Instruction *StartInst,
       // If this is a store, see if we can merge it in.
       if (!NextStore->isSimple()) break;
 
+      // The scan is shared by the store-start and the memset-start path, so
+      // a plain store or a memset must not swallow a following write barrier
+      // store either.
+      if (isCangjieWriteBarrierStore(NextStore)) break;
+
       Value *StoredVal = NextStore->getValueOperand();
 
       // Don't convert stores of non-integral pointer types to memsets (which
@@ -667,6 +673,12 @@ bool MemCpyOptPass::processStore(StoreInst *SI, BasicBlock::iterator &BBI) {
   // conservatively expand !nontemporal memset calls back to sequences of
   // store instructions (effectively undoing the merging).
   if (SI->getMetadata(LLVMContext::MD_nontemporal))
+    return false;
+
+  // Same for the Cangjie write barrier: it is rebuilt from this store by
+  // cj-gcinstr-restore, and none of the transforms below can carry it over to
+  // a memset or a memcpy.
+  if (isCangjieWriteBarrierStore(SI))
     return false;
 
   const DataLayout &DL = SI->getModule()->getDataLayout();

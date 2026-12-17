@@ -37,6 +37,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Scalar/LoopIdiomRecognize.h"
+#include "llvm/Transforms/Scalar/CJGCInstrReplace.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
@@ -482,6 +483,12 @@ LoopIdiomRecognize::isLegalStore(StoreInst *SI) {
 
   // Avoid merging nontemporal stores.
   if (SI->getMetadata(LLVMContext::MD_nontemporal))
+    return LegalStoreKind::None;
+
+  // A Cangjie write barrier has to stay a store: cj-gcinstr-restore rebuilds
+  // it afterwards, and neither a memset nor a memcpy formed here would keep
+  // the SATB record of the references the barrier overwrites.
+  if (isCangjieWriteBarrierStore(SI))
     return LegalStoreKind::None;
 
   Value *StoredVal = SI->getValueOperand();

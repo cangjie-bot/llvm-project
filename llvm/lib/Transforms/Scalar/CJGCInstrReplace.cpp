@@ -35,6 +35,25 @@ SmallDenseMap<Intrinsic::ID, StringRef> CJGCInstrReplace::GCIntrinsicIDToLabel =
     {{Intrinsic::cj_gcread_ref, CJGCInstrReplace::GC_READ_REF_IID},
      {Intrinsic::cj_gcwrite_ref, CJGCInstrReplace::GC_WRITE_REF_IID}};
 
+bool llvm::isCangjieWriteBarrierStore(const StoreInst *SI) {
+  if (SI->getMetadata(CJGCInstrReplace::GC_WRITE_REF_IID))
+    return true;
+
+  // cj-gcinstr-restore rebuilds the barrier from the operand types and never
+  // reads the metadata, so a barrier store that lost its metadata on the way
+  // is still restored. Match that contract: an addrspace(1) pointer stored
+  // into addrspace(1) memory of a gc "cangjie" function. A store into an
+  // alloca is not restored, and allocas are not in addrspace(1).
+  if (!SI->getFunction()->hasCangjieGC())
+    return false;
+  auto IsHeapPointer = [](Type *Ty) {
+    const auto *PtrTy = dyn_cast<PointerType>(Ty);
+    return PtrTy && PtrTy->getAddressSpace() == 1;
+  };
+  return IsHeapPointer(SI->getValueOperand()->getType()) &&
+         IsHeapPointer(SI->getPointerOperand()->getType());
+}
+
 PreservedAnalyses CJGCInstrReplace::run(Function &F,
                                         FunctionAnalysisManager &FAM) {
   if (runImpl(F)) {
