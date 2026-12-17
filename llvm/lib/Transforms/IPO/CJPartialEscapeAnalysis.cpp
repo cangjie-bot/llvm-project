@@ -42,6 +42,7 @@
 #include "llvm/Transforms/Utils/Local.h"
 
 #include <algorithm>
+#include <limits>
 
 #define DEBUG_TYPE "escape-analysis"
 using namespace llvm;
@@ -2417,29 +2418,31 @@ static void countRefOffsets(StructType *ST, SmallVectorImpl<uint64_t> &Offsets,
 static void countArrayOffsets(ArrayType *AT, SmallVectorImpl<uint64_t> &Offsets,
                               uint64_t BaseOff, const DataLayout &DL,
                               unsigned Left, unsigned Right) {
-  uint32_t Size = AT->getNumElements();
+  uint64_t Size = AT->getNumElements();
   Type *ElementType = AT->getElementType();
+  uint64_t ElementSize = DL.getTypeAllocSize(ElementType).getFixedSize();
   if (Size == 0) { // Array type
-    uint32_t ElementSize = DL.getTypeAllocSize(ElementType);
+    if (ElementSize == 0) {
+      return;
+    }
     Size = (Right + ElementSize - 1) / ElementSize;
   }
   if (isa<PointerType>(ElementType)) {
-    for (unsigned Idx = 0; Idx < Size; Idx++) {
+    for (uint64_t Idx = 0; Idx < Size; Idx++) {
       uint64_t Off = BaseOff + Idx * 8;
       if (Off >= Left && Off < Right) {
         Offsets.push_back(Off);
       }
     }
   } else if (StructType *ArrayStruct = dyn_cast<StructType>(ElementType)) {
-    uint32_t DerivedOffset = DL.getStructLayout(ArrayStruct)->getSizeInBytes();
-    for (unsigned Idx = 0; Idx < Size; Idx++) {
+    uint64_t DerivedOffset = DL.getStructLayout(ArrayStruct)->getSizeInBytes();
+    for (uint64_t Idx = 0; Idx < Size; Idx++) {
       countRefOffsets(ArrayStruct, Offsets, BaseOff + Idx * DerivedOffset, DL,
                       Left, Right);
     }
   } else if (ArrayType *AET = dyn_cast<ArrayType>(ElementType)) {
-    uint32_t DerivedOffset = DL.getTypeSizeInBits(ElementType);
-    for (unsigned Idx = 0; Idx < Size; Idx++) {
-      countArrayOffsets(AET, Offsets, BaseOff + Idx * DerivedOffset, DL, Left,
+    for (uint64_t Idx = 0; Idx < Size; Idx++) {
+      countArrayOffsets(AET, Offsets, BaseOff + Idx * ElementSize, DL, Left,
                         Right);
     }
   }
@@ -3055,9 +3058,23 @@ bool CJEscapeAnalysis::tryMarkSpreadVisited(GCPtr *P, unsigned ES, bool Direct,
   return SpreadVisited.insert(BaseKey).second;
 }
 
+// Accumulate a GEP constant offset only when it still fits in int. Callers
+// treat larger offsets as unknown and take the conservative escape path.
+static bool addOffsetWithinIntRange(uint64_t AddOffset,
+                                    uint64_t &TotalOffset)
+{
+  if (AddOffset > static_cast<uint64_t>(std::numeric_limits<int>::max()) -
+                      TotalOffset) {
+    return false;
+  }
+  TotalOffset += AddOffset;
+  return true;
+}
+
 Value *CJEscapeAnalysis::getBaseValue(Value *CV, int &Offset) {
   Offset = 0;
   bool InfoEscapeInfo = false;
+  uint64_t TotalOffset = 0;
   Value *V = CV;
   while (true) {
     if (auto *CI = dyn_cast<CastInst>(V)) {
@@ -3074,10 +3091,9 @@ Value *CJEscapeAnalysis::getBaseValue(Value *CV, int &Offset) {
     } else if (auto *GEPI = dyn_cast<GetElementPtrInst>(V)) {
       APInt GEPOffset(GEPI->getModule()->getDataLayout().getIndexSizeInBits(0),
                       0);
-      if (GEPI->accumulateConstantOffset(GEPI->getModule()->getDataLayout(),
-                                         GEPOffset)) {
-        Offset += GEPOffset.getZExtValue();
-      } else {
+      if (!GEPI->accumulateConstantOffset(GEPI->getModule()->getDataLayout(),
+                                          GEPOffset) ||
+          !addOffsetWithinIntRange(GEPOffset.getZExtValue(), TotalOffset)) {
         InfoEscapeInfo = true;
       }
       V = GEPI->getPointerOperand();
@@ -3089,6 +3105,8 @@ Value *CJEscapeAnalysis::getBaseValue(Value *CV, int &Offset) {
   }
   if (InfoEscapeInfo) {
     Offset = -1;
+  } else {
+    Offset = static_cast<int>(TotalOffset);
   }
   return V;
 }
