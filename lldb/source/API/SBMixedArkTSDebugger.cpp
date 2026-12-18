@@ -23,6 +23,26 @@ SBMixedArkTSDebugger::SBMixedArkTSDebugger() {
   LLDB_INSTRUMENT_VA(this);
 }
 
+SBMixedArkTSDebugger::SBMixedArkTSDebugger(const SBMixedArkTSDebugger &rhs)
+    : m_opaque_ptr(rhs.m_opaque_ptr
+                       ? new MixedArkTSDebugger(*rhs.m_opaque_ptr)
+                       : nullptr) {
+  LLDB_INSTRUMENT_VA(this, rhs);
+}
+
+SBMixedArkTSDebugger &
+SBMixedArkTSDebugger::operator=(const SBMixedArkTSDebugger &rhs) {
+  LLDB_INSTRUMENT_VA(this, rhs);
+  if (this != &rhs) {
+    auto *replacement = rhs.m_opaque_ptr
+                            ? new MixedArkTSDebugger(*rhs.m_opaque_ptr)
+                            : nullptr;
+    delete m_opaque_ptr;
+    m_opaque_ptr = replacement;
+  }
+  return *this;
+}
+
 SBMixedArkTSDebugger::SBMixedArkTSDebugger(const lldb::SBTarget &rhs)
     : m_opaque_ptr(new MixedArkTSDebugger(rhs.GetSP())) {
   LLDB_INSTRUMENT_VA(this, rhs);
@@ -43,11 +63,19 @@ SBMixedArkTSDebugger::~SBMixedArkTSDebugger() {
 lldb::SBData SBMixedArkTSDebugger::GetBackTrace(SBError &er) {
   LLDB_INSTRUMENT_VA(this, er);
 
+  if (!m_opaque_ptr) {
+    er.SetErrorString("invalid mixed ArkTS debugger");
+    return SBData();
+  }
   return SBData(m_opaque_ptr->GetCurrentThreadBackTrace(er.ref()));
 }
 
 lldb::SBData SBMixedArkTSDebugger::OperateDebugMessage(const char *message, SBError &er) {
   LLDB_INSTRUMENT_VA(this, er);
 
+  if (!m_opaque_ptr) {
+    er.SetErrorString("invalid mixed ArkTS debugger");
+    return SBData();
+  }
   return SBData(m_opaque_ptr->GetCurrentThreadOperateDebugMessageResult(message, er.ref()));
 }

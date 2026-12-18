@@ -19,6 +19,10 @@ class LLDB_API SBMixedArkTSDebugger {
 public:
   SBMixedArkTSDebugger();
 
+  SBMixedArkTSDebugger(const SBMixedArkTSDebugger &rhs);
+
+  SBMixedArkTSDebugger &operator=(const SBMixedArkTSDebugger &rhs);
+
   SBMixedArkTSDebugger(const lldb::SBTarget &rhs);
 
   SBMixedArkTSDebugger(const lldb::TargetSP &target_sp);
@@ -40,7 +44,7 @@ public:
   lldb::SBData OperateDebugMessage(const char *message, SBError &er);
 
 private:
-  lldb_private::MixedArkTSDebugger* m_opaque_ptr;
+  lldb_private::MixedArkTSDebugger* m_opaque_ptr = nullptr;
 };
 
 } // namespace lldb
