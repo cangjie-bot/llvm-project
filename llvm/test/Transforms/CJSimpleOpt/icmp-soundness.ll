@@ -72,6 +72,26 @@ exit:
   ret i1 false
 }
 
+; With nuw, "size - 1" cannot wrap, so the smaller bound proves the later one.
+; CHECK-LABEL: @sub_with_nuw(
+; CHECK: br i1 true, label %then, label %exit
+define i1 @sub_with_nuw(i64 %limit) {
+entry:
+  %smaller = sub nuw i64 %limit, 1
+  %earlier = icmp ult i64 3, %smaller
+  br i1 %earlier, label %body, label %exit
+
+body:
+  %later = icmp ult i64 3, %limit
+  br i1 %later, label %then, label %exit
+
+then:
+  ret i1 true
+
+exit:
+  ret i1 false
+}
+
 ; "V | C" is not strictly larger than V, so a strict comparison cannot use it.
 ; CHECK-LABEL: @or_not_strict(
 ; CHECK: %larger = or i64 %limit, 1
