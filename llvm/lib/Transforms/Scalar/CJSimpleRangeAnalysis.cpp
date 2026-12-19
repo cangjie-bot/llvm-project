@@ -573,9 +573,10 @@ bool CJSimpleRangeAnalysisPass::processBasicBlock(BasicBlock &BB) {
 // %0 = fadd double %n, -2.000000e+00
 // %1 = fadd double %0, -2.000000e+00
 // => %1 = fadd double %n, -4.000000e+00
-//
-// For integers this reassociation is exact modulo 2^64 (a legal refinement
-// with nsw/nuw inheritance). For strict-FP floats it is NOT generally sound:
+// For integers this reassociation is exact modulo the operand width. Do not
+// inherit nsw/nuw when folding a chain: an earlier operation may wrap in the
+// opposite direction even when the operation being folded has those flags.
+// For strict-FP floats it is NOT generally sound:
 // (round(round(x + c1) + c2)) != round(x + c1 + c2) can differ, so the fold
 // is applied only when it is provably exact -- the base is a proven
 // integer-valued double and the accumulated |constant| stays under
@@ -585,8 +586,6 @@ bool CJSimpleRangeAnalysisPass::processBasicBlock(BasicBlock &BB) {
 bool CJSimpleRangeAnalysisPass::simplifyBinaryInst(Function &F) {
   bool Changed = false;
   SmallMapVector<Instruction *, std::pair<Value *, int64_t>, 8> DeadInsts;
-  // 0: nsw, 1: nuw
-  SmallMapVector<Instruction *, std::pair<bool, bool>, 8> NswNuwInfo;
   for (auto &I : instructions(F)) {
     if (auto *BO = dyn_cast<BinaryOperator>(&I)) {
       APInt Diff(64, 0);
@@ -599,8 +598,6 @@ bool CJSimpleRangeAnalysisPass::simplifyBinaryInst(Function &F) {
              Mag.uge(APInt(64, MaxExactChainMag.getValue()))))
           continue;
         DeadInsts[&I] = {V, Diff.getSExtValue()};
-        if (BO->getType()->isIntegerTy())
-          NswNuwInfo[&I] = {BO->hasNoSignedWrap(), BO->hasNoUnsignedWrap()};
       }
     }
   }
@@ -621,10 +618,11 @@ bool CJSimpleRangeAnalysisPass::simplifyBinaryInst(Function &F) {
                                      static_cast<double>(Info.second))
                    : ConstantInt::get(Info.first->getType(), Info.second);
     auto *New = BinaryOperator::Create(OP, Info.first, CV, "", I);
-    if (New->getType()->isIntegerTy()) {
-      New->setHasNoSignedWrap(NswNuwInfo[I].first);
-      if (Info.second >= 0) // add nuw %x, -1 -> -1 by instcombine.
-        New->setHasNoUnsignedWrap(NswNuwInfo[I].second);
+    // A plain add with an unchanged LHS is not reassociated, so its own flags
+    // remain valid. A sub or any reduced chain must not propagate them.
+    if (I->getOpcode() == Instruction::Add && Info.first == I->getOperand(0)) {
+      New->setHasNoSignedWrap(I->hasNoSignedWrap());
+      New->setHasNoUnsignedWrap(I->hasNoUnsignedWrap());
     }
     I->replaceAllUsesWith(New);
     I->eraseFromParent();
