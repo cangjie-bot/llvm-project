@@ -717,18 +717,11 @@ struct ICmpOptimization {
     switch (I->getOpcode()) {
     default:
       return false;
-    case Instruction::Call: {
-      auto *CB = cast<CallBase>(I);
-      auto IID = CB->getIntrinsicID();
-      if (IID != Intrinsic::smul_with_overflow &&
-          IID != Intrinsic::umul_with_overflow &&
-          IID != Intrinsic::sadd_with_overflow &&
-          IID != Intrinsic::uadd_with_overflow)
-        return false;
-    }
-      [[fallthrough]];
     case Instruction::Add:
     case Instruction::Mul:
+      if (!I->hasNoSignedWrap())
+        return false;
+      [[fallthrough]];
     case Instruction::Xor:
     case Instruction::And:
       return isPositiveOrZeroValue(I->getOperand(0), Set) &&
@@ -746,8 +739,21 @@ struct ICmpOptimization {
       return isPositiveOrZeroValue(SI->getTrueValue(), Set) &&
              isPositiveOrZeroValue(SI->getFalseValue(), Set);
     } break;
-    case Instruction::ExtractValue:
-      return isPositiveOrZeroValue(I->getOperand(0), Set);
+    case Instruction::ExtractValue: {
+      auto *EV = cast<ExtractValueInst>(I);
+      auto *WO = dyn_cast<WithOverflowInst>(EV->getAggregateOperand());
+      if (!WO || EV->getNumIndices() != 1 || EV->getIndices()[0] != 0)
+        return false;
+      auto ID = WO->getIntrinsicID();
+      if (ID != Intrinsic::sadd_with_overflow &&
+          ID != Intrinsic::smul_with_overflow)
+        return false;
+      // PHI operands are used on the incoming edge, which may be guarded
+      // even when the first iteration bypasses the overflow check.
+      return isOverflowIntrinsicNoWrap(WO, DT) &&
+             isPositiveOrZeroValue(WO->getLHS(), Set) &&
+             isPositiveOrZeroValue(WO->getRHS(), Set);
+    }
     case Instruction::Load:
       auto *LI = cast<LoadInst>(I);
       return isLoadFromArray(LI->getPointerOperand());
