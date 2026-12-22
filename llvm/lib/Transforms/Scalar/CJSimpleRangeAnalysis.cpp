@@ -367,6 +367,14 @@ CJSimpleRangeAnalysisPass::getCRs(const ConditionState &Prev,
   }
   if (Prev.Pred >= CmpInst::ICMP_EQ && Prev.Pred <= CmpInst::ICMP_SLE &&
       Curr.Pred >= CmpInst::ICMP_EQ && Curr.Pred <= CmpInst::ICMP_SLE) {
+    auto IsOffsetUnsignedGreater = [](const ConditionState &CS) {
+      return (CS.Pred == CmpInst::ICMP_UGT || CS.Pred == CmpInst::ICMP_UGE) &&
+             !CS.Diff.isZero();
+    };
+    // Rotating an offset UGT/UGE range requires wrapped-range handling.
+    // Refuse to prove either comparison rather than losing wrapped inputs.
+    if (IsOffsetUnsignedGreater(Prev) || IsOffsetUnsignedGreater(Curr))
+      return {ConstantRange::getFull(64), ConstantRange::getFull(64)};
     ConstantRange CurrCR = ConstantRange::makeExactICmpRegion(
         Curr.Pred, APInt(BIT_WIDTH_64, CurrValue));
     UnsignedLessCheck(Curr, CurrCR);
