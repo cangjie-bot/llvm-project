@@ -684,27 +684,6 @@ struct ICmpOptimization {
     return BI;
   }
 
-  bool isLoadFromArray(Value *Ptr, unsigned Times = 3) {
-    auto IsArrayType = [](Type *Ty) {
-      auto *ST = dyn_cast<StructType>(Ty);
-      return ST && ST->hasName() &&
-             (ST->getName().isCangjieArrayLayout() ||
-              ST->getName().isCangjieArrayRecord());
-    };
-    if (Times == 0)
-      return false;
-    if (auto *GEP = dyn_cast<GEPOperator>(Ptr))
-      return IsArrayType(GEP->getSourceElementType()) ||
-             isLoadFromArray(GEP->getPointerOperand(), --Times);
-    else if (auto *BC = dyn_cast<BitCastInst>(Ptr)) {
-      Value *OP = BC->getOperand(0);
-      return (isa<PointerType>(OP->getType()) &&
-              IsArrayType(OP->getType()->getNonOpaquePointerElementType())) ||
-             isLoadFromArray(OP, --Times);
-    }
-    return false;
-  }
-
   bool isPositiveOrZeroValue(Value *V, SmallSet<Value *, 8> &Set) {
     if (auto *CI = dyn_cast<ConstantInt>(V))
       return CI->getValue().isNonNegative();
@@ -754,9 +733,6 @@ struct ICmpOptimization {
              isPositiveOrZeroValue(WO->getLHS(), Set) &&
              isPositiveOrZeroValue(WO->getRHS(), Set);
     }
-    case Instruction::Load:
-      auto *LI = cast<LoadInst>(I);
-      return isLoadFromArray(LI->getPointerOperand());
     }
   }
 
