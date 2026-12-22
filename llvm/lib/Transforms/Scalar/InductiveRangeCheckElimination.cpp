@@ -1891,7 +1891,13 @@ InductiveRangeCheckElimination::isProfitableToTransform(const Loop &L,
   return true;
 }
 
-// a + b ult c, a >= 0, a + b nuw => a ult select(b <= c, c - b, 0)
+// a + b ult c, a >= 0, a + b nuw => a ult select(b ule c, c - b, 0)
+// The comparison guarding "c - b" has to be unsigned.  For a b that is greater
+// than c in the unsigned sense (a negative b, say) "a + b" only gets below c by
+// wrapping, which the nuw flag rules out, so the check always fails there.  A
+// signed comparison would select "c - b" and turn the failing check into a
+// passing one.  The zero operand of the select takes the width of the compared
+// values.
 static bool optimizeNUWCompare(Loop *L, ScalarEvolution &SE) {
   bool Changed = false;
   for (auto *BB : L->getBlocks()) {
@@ -1918,10 +1924,10 @@ static bool optimizeNUWCompare(Loop *L, ScalarEvolution &SE) {
       continue;
 
     IRBuilder<> IRB(L->getLoopPreheader()->getTerminator());
-    auto *ICI0 = IRB.CreateICmp(CmpInst::Predicate::ICMP_SLE, OP1, RHS);
+    auto *ICI0 = IRB.CreateICmp(CmpInst::Predicate::ICMP_ULE, OP1, RHS);
     auto *SubI = IRB.CreateSub(RHS, OP1);
     auto *SI =
-        IRB.CreateSelect(ICI0, SubI, ConstantInt::get(IRB.getInt64Ty(), 0));
+        IRB.CreateSelect(ICI0, SubI, ConstantInt::get(RHS->getType(), 0));
     IRB.SetInsertPoint(BB->getTerminator());
     auto *ICI1 = IRB.CreateCmp(CmpInst::Predicate::ICMP_ULT, OP0, SI);
     auto *Cond = cast<Instruction>(BI->getCondition());
@@ -2024,10 +2030,10 @@ bool InductiveRangeCheckElimination::run(
     return false;
 
   LoopConstrainer LC(*L, LI, LPMAddNewLoop, LS, SE, DT, SafeIterRange.value());
-  bool Changed = CJPipeline ? optimizeNUWCompare(L, SE) : false;
-  Changed |= LC.run();
+  bool NUWChanged = CJPipeline ? optimizeNUWCompare(L, SE) : false;
+  bool Constrained = LC.run();
 
-  if (Changed) {
+  if (Constrained) {
     auto PrintConstrainedLoopInfo = [L]() {
       dbgs() << "irce: in function ";
       dbgs() << L->getHeader()->getParent()->getName() << ": ";
@@ -2050,7 +2056,7 @@ bool InductiveRangeCheckElimination::run(
     }
   }
 
-  return Changed;
+  return NUWChanged || Constrained;
 }
 
 Pass *llvm::createInductiveRangeCheckEliminationPass() {
