@@ -177,6 +177,12 @@ static bool isCJDeferenceablePointer(const Value *V, const Instruction *CtxI,
                                      const DominatorTree *DT) {
   if (!DT || !CtxI)
     return false;
+  // A dynamically indexed AS1 GEP may depend on a bounds check that does not
+  // dominate CtxI. Do not use the CJ non-null shortcut to speculate it.
+  const auto *GEP = dyn_cast<GEPOperator>(V->stripPointerCasts());
+  if (GEP && GEP->getPointerAddressSpace() == 1U &&
+      !GEP->hasAllConstantIndices())
+    return false;
   if (isa<Instruction>(V) && V->getType()->isPointerTy()) {
     auto *Base = getUnderlyingObject(V);
     // If Base is a normal instruction, check whether the type of Base is in
