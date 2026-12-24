@@ -554,15 +554,19 @@ std::string lldb_private::formatters::GetBigIntvalue(ValueObject &value) {
   lldb::ValueObjectSP negSign = value.GetChildMemberWithName(ConstString("negSign"), true);
   lldb::ValueObjectSP valueIntArr = value.GetChildMemberWithName(ConstString("intArr"), true);
   if (!bint || !negSign || !valueIntArr) {
-    return "0";
-  }
-  auto value_int = bint->GetValueAsUnsigned(UINT64_MAX);
-  auto value_negSign = negSign->GetValueAsSigned(INT64_MAX);
-  auto array_len = valueIntArr->GetChildMemberWithName(ConstString("len"), true);
-  if (!array_len) {
-    return "0";
+    return "";
   }
   bool success = false;
+  auto value_int = bint->GetValueAsUnsigned(0, &success);
+  if (!success)
+    return "";
+  auto value_negSign = negSign->GetValueAsSigned(0, &success);
+  if (!success)
+    return "";
+  auto array_len = valueIntArr->GetChildMemberWithName(ConstString("len"), true);
+  if (!array_len) {
+    return "";
+  }
   auto len = array_len->GetValueAsSigned(0, &success);
   // Keep the size calculation in BigInt::ToString representable.
   if (!success || len < 0 || len > INT64_MAX / 32 - 2)
@@ -582,7 +586,7 @@ std::string lldb_private::formatters::GetBigIntvalue(ValueObject &value) {
   auto rawptr = valueIntArr->GetChildMemberWithName(ConstString("rawptr"), true);
   auto m_start = valueIntArr->GetChildMemberWithName(ConstString("start"), true);
   if (!rawptr || !m_start) {
-    return "0";
+    return "";
   }
 
   auto m_elements = rawptr->GetChildMemberWithName(ConstString("elements"), true);
@@ -663,7 +667,7 @@ public:
     std::string decimalStrArr(unscaleValStrArr);
     if (decimalPointIndex == 0) {
       if (unscaleValStrArr.at(0) == '-') {
-        decimalStrArr.insert(0, 1, '-');
+        decimalStrArr.insert(1, 1, '0');
         decimalStrArr.insert(2, 1, '.'); // position is 2
       } else {
         decimalStrArr.insert(0, 1, '0');
@@ -684,25 +688,16 @@ public:
       // decimalPointIndex less than 0, decimal point in the left of bigint value.
       const uint64_t distance = uint64_t(-(decimalPointIndex + 1)) + 1;
       const auto max_size = unscaleValStrArr.max_size();
-      if (max_size < 3 || distance > max_size - 3)
+      if (max_size < 2 || distance > max_size - 2)
         return "";
-      size_t padding = static_cast<size_t>(distance) + 3;
+      size_t padding = static_cast<size_t>(distance) + 2;
       if (unscaleValStrArr.size() > max_size - padding)
         return "";
-      std::string temp(unscaleValStrArr.size() + padding, '0');
-      decimalStrArr = temp;
-      if (unscaleValStrArr[0] == '-') {
-        decimalStrArr[0] = '-';
-        decimalStrArr[2] = '.'; // Index 2.
-        for (int64_t i = 1; i < unscaleValStrArr.size(); i++) {
-          decimalStrArr[distance + 3 + i] = unscaleValStrArr[i]; // Offset 3.
-        }
-      } else {
-        decimalStrArr[1] = '.';
-        for (int64_t i = 0; i < unscaleValStrArr.size(); i++) {
-          decimalStrArr[distance + 2 + i] = unscaleValStrArr[i]; // Offset 2.
-        }
-      }
+      const bool negative = unscaleValStrArr[0] == '-';
+      decimalStrArr = negative ? "-0." : "0.";
+      decimalStrArr.append(static_cast<size_t>(distance), '0');
+      decimalStrArr.append(unscaleValStrArr, negative ? 1 : 0,
+                          std::string::npos);
     }
     return decimalStrArr;
   }

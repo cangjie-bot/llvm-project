@@ -206,14 +206,16 @@ UserExpression::Evaluate(ExecutionContext &exe_ctx,
     }
   }
   auto thread = exe_ctx.GetThreadPtr();
-  lldb::CJThreadSP old_cjthread = process->GetBindCJThread();
-  lldb::CJThreadSP new_cjthread = process->FindCJThreadByOSThreadID(thread->GetID(), false);
-  if (old_cjthread != new_cjthread) {
-    if (old_cjthread) {
-      old_cjthread->UnBindCJThreadToOSThread(*process);
-    }
-    if (new_cjthread) {
-      new_cjthread->BindCJThreadToOSThread(*process);
+  if (process && thread) {
+    lldb::CJThreadSP old_cjthread = process->GetBindCJThread();
+    lldb::CJThreadSP new_cjthread = process->FindCJThreadByOSThreadID(thread->GetID(), false);
+    if (old_cjthread != new_cjthread) {
+      if (old_cjthread) {
+        old_cjthread->UnBindCJThreadToOSThread(*process);
+      }
+      if (new_cjthread) {
+        new_cjthread->BindCJThreadToOSThread(*process);
+      }
     }
   }
 
