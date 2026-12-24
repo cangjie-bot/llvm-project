@@ -202,8 +202,25 @@ static bool isDereferenceableAndAlignedPointer(
     unsigned MaxDepth) {
   assert(V->getType()->isPointerTy() && "Base must be pointer");
 
-  if (CJPipeline && isCJDeferenceablePointer(V, CtxI, DT))
-    return true;
+  if (CJPipeline) {
+    const auto *GEP = dyn_cast<GEPOperator>(V->stripPointerCasts());
+    if (GEP && GEP->getPointerAddressSpace() == 1U &&
+        GEP->hasAllConstantIndices()) {
+      // A constant offset is not necessarily in bounds. If its object size is
+      // unknown, disable the CJ non-null shortcut but retain generic reasoning.
+      ObjectSizeOpts Opts;
+      Opts.RoundToAlign = false;
+      Opts.NullIsUnknownSize = true;
+      uint64_t ObjSize;
+      if (!getObjectSize(V, ObjSize, DL, TLI, Opts)) {
+        DT = nullptr;
+      } else if (Size.ugt(ObjSize)) {
+        return false;
+      }
+    }
+    if (isCJDeferenceablePointer(V, CtxI, DT))
+      return true;
+  }
 
   // Recursion limit.
   if (MaxDepth-- == 0)
