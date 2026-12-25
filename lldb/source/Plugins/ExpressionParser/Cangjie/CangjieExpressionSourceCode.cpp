@@ -13,19 +13,8 @@
 #include "lldb/Target/ExecutionContext.h"
 #include "lldb/Target/StackFrame.h"
 #include "lldb/Utility/StreamString.h"
-#include <regex>
 
 using namespace lldb_private;
-
-bool ValidateClassname(const std::string& classname) {
-    if (classname.empty()) {
-        return false;
-    }
-
-    const std::regex pattern(R"(^[a-zA-Z0-9_.<,>]+$)");
-
-    return std::regex_match(classname, pattern);
-}
 
 bool CangjieExpressionSourceCode::GetText(
     std::string &text, ExecutionContext &exe_ctx, bool add_locals,
@@ -63,7 +52,7 @@ bool CangjieExpressionSourceCode::GetText(
           module_imports.c_str(), m_body.c_str());
       break;
     case WrapKind::MemberFunction:
-      std::string classname = ValidateClassname(m_class_name) ? m_class_name : "";
+      std::string classname = m_class_name;
       if (auto *frame = exe_ctx.GetFramePtr()) {
         auto *unit =
             frame->GetSymbolContext(lldb::eSymbolContextCompUnit).comp_unit;

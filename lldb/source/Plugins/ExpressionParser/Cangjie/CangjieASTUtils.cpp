@@ -514,10 +514,11 @@ OwnedPtr<AST::Type> CangjieASTBuiler::CreateAstType(AstTypeInfo info, Ptr<Decl> 
   if (IsFunctionType(ConstString(name))) {
     return CreateFuncType(target, pkg, type);
   }
-  if (StartsWith(name, TUPLE_NAME)) {
+  if (name == TUPLE_NAME ||
+      (StartsWith(name, TUPLE_NAME + "<") && name.back() == '>')) {
     return CreateTupleType(AstTypeInfo(name, type), target, pkg);
   }
-  if (StartsWith(name, VARRAY_NAME)) {
+  if (StartsWith(name, VARRAY_NAME + "<") && name.back() == '>') {
     return CreateVArrayType(name, target);
   }
   if (StartsWith(name, OPTION_NAME)) {
