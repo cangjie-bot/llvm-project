@@ -652,11 +652,9 @@ public:
       }
       const auto zeros = static_cast<uint64_t>(-int64_t(_scale));
       const auto max_size = _bigInt.max_size();
-      if (zeros > max_size ||
-          _bigInt.size() > (max_size - zeros) / 2)
+      if (zeros > max_size || _bigInt.size() > max_size - zeros)
         return "";
-      // Preserve the existing negative-scale summary representation.
-      return _bigInt + std::string(_bigInt.size() + zeros, '0');
+      return _bigInt + std::string(static_cast<size_t>(zeros), '0');
     }
     std::string unscaleValStrArr = _bigInt;
     // scale value bigger than 0, need insert decimal point to corresponding position.

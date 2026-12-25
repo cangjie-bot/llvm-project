@@ -9,6 +9,9 @@
 //===----------------------------------------------------------------------===//
 
 #include "CangjieExpressionSourceCode.h"
+#include "CangjieASTUtils.h"
+#include "lldb/Target/ExecutionContext.h"
+#include "lldb/Target/StackFrame.h"
 #include "lldb/Utility/StreamString.h"
 #include <regex>
 
@@ -61,6 +64,19 @@ bool CangjieExpressionSourceCode::GetText(
       break;
     case WrapKind::MemberFunction:
       std::string classname = ValidateClassname(m_class_name) ? m_class_name : "";
+      if (auto *frame = exe_ctx.GetFramePtr()) {
+        auto *unit =
+            frame->GetSymbolContext(lldb::eSymbolContextCompUnit).comp_unit;
+        if (unit && !classname.empty()) {
+          const auto pkg = GetPkgNameFromCompilerUnit(*unit);
+          if (!pkg.empty()) {
+            // A wildcard import does not bind the package name. Qualify the
+            // extended type to distinguish it from names in std.core.
+            module_imports += "import " + pkg + "\n";
+            classname = pkg.substr(pkg.rfind('.') + 1) + "." + classname;
+          }
+        }
+      }
       wrap_stream.Printf(
           "package __cjdb_expr\n"
           "%s\n"
