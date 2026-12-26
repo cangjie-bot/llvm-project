@@ -4086,7 +4086,11 @@ void Process::ProcessEventData::DoOnRemoval(Event *event_ptr) {
     }
   }
 
-  lldb::tid_t selected_thread_id = process_sp->GetThreadList().GetSelectedThread()->GetID();
+  ThreadSP selected_thread = process_sp->GetThreadList().GetSelectedThread();
+  if (!selected_thread) {
+    return;
+  }
+  lldb::tid_t selected_thread_id = selected_thread->GetID();
   lldb::CJThreadSP old_cjthread = process_sp->GetBindCJThread();
   if (old_cjthread && old_cjthread->GetHostThreadID() == selected_thread_id) {
     return;
