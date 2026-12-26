@@ -260,6 +260,11 @@ CJSimpleRangeAnalysisPass::checkAndGetConditionBaseDiff(BranchInst *BI,
           dyn_cast<CmpInst>(BI->getCondition())) { // Now only support cmp.
     Value *CmpLHS = Cmp->getOperand(0);
     Value *CmpRHS = Cmp->getOperand(1);
+    Type *Ty = CmpLHS->getType();
+    // Narrow integer offsets wrap at the operand width. Other types retain
+    // the existing 64-bit model.
+    if (Ty->isIntegerTy() && Ty->getIntegerBitWidth() < BIT_WIDTH_64)
+      Diff = APInt(Ty->getIntegerBitWidth(), 0);
     // Currently, only deal with (cmp pred %x, constant integer).
     auto [Tag, IV] = getValidConstantInteger(CmpRHS);
     if (!Tag)
@@ -375,18 +380,21 @@ CJSimpleRangeAnalysisPass::getCRs(const ConditionState &Prev,
     // Refuse to prove either comparison rather than losing wrapped inputs.
     if (IsOffsetUnsignedGreater(Prev) || IsOffsetUnsignedGreater(Curr))
       return {ConstantRange::getFull(64), ConstantRange::getFull(64)};
-    ConstantRange CurrCR = ConstantRange::makeExactICmpRegion(
-        Curr.Pred, APInt(BIT_WIDTH_64, CurrValue));
-    UnsignedLessCheck(Curr, CurrCR);
-    ConstantRange PrevCR = ConstantRange::getFull(64);
+    const unsigned IntWidth = Prev.Diff.getBitWidth();
+    // Rotate the exact region of the original constant by -Diff at the
+    // operand width so wrapped inputs are kept for every integer width.
+    auto MakeIntegerRegion = [IntWidth](const ConditionState &CS) {
+      return ConstantRange::makeExactICmpRegion(CS.Pred, APInt(IntWidth, CS.CI))
+          .subtract(CS.Diff);
+    };
+    ConstantRange CurrCR = MakeIntegerRegion(Curr);
+    ConstantRange PrevCR = ConstantRange::getFull(IntWidth);
     if (BBValueCRs.count(Prev.BB) && BBValueCRs[Prev.BB].count(Prev.BV)) {
       PrevCR = Prev.PredCR == ConditionResult::FALSE
                    ? BBValueCRs[Prev.BB][Prev.BV].FCR
                    : BBValueCRs[Prev.BB][Prev.BV].TCR;
     } else {
-      PrevCR = ConstantRange::makeExactICmpRegion(
-          Prev.Pred, APInt(BIT_WIDTH_64, PrevValue));
-      UnsignedLessCheck(Prev, PrevCR);
+      PrevCR = MakeIntegerRegion(Prev);
       if (Prev.PredCR == ConditionResult::FALSE)
         PrevCR = PrevCR.inverse();
     }
